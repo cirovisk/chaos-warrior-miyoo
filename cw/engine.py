@@ -1046,23 +1046,31 @@ class ChaosWarriorGame:
         mw, mh = self.map_data["width"], self.map_data["height"]
         if x < 0 or y < 0 or x >= mw or y >= mh:
             return False
+        bit = (1 << (d // 2 - 1)) & 0x0F
+        tiles = []
+        # Tile events at (x, y) first (matches RPG Maker MZ allTiles)
+        for ev in self.events.values():
+            if ev.page and not ev.through and ev.tile_id > 0 and ev.x == x and ev.y == y:
+                tiles.append(ev.tile_id)
         data = self.map_data["data"]
-        bit = {2: 0x01, 4: 0x02, 6: 0x04, 8: 0x08}.get(d, 0)
-        # Check from top tile layer down
         for layer in (3, 2, 1, 0):
             tid = data[layer * mw * mh + y * mw + x]
-            if tid == 0:
-                continue
+            if tid > 0:
+                tiles.append(tid)
+        for tid in tiles:
             flag = self.tileset_flags[tid] if tid < len(self.tileset_flags) else 0
-            if flag & 0x10:  # Star tile (passable overhead)
+            if (flag & 0x10) != 0:  # [*] No effect on passage
                 continue
-            if (flag & bit) == 0:
+            if (flag & bit) == 0:  # [o] Passable
                 return True
-            if (flag & 0x0F) == 0x0F:
+            if (flag & bit) == bit:  # [x] Impassable
                 return False
-        return True
+        return False
 
-    def can_move_to(self, nx, ny, d, ignore_events=False):
+    def can_move_to(self, x, y, d, ignore_events=False):
+        nx, ny = x + DIR_DX[d], y + DIR_DY[d]
+        if not self.is_passable(x, y, d):
+            return False
         if not self.is_passable(nx, ny, 10 - d):
             return False
         if not ignore_events:
@@ -1074,7 +1082,7 @@ class ChaosWarriorGame:
     def move_char(self, char, d):
         char.direction = d
         nx, ny = char.x + DIR_DX[d], char.y + DIR_DY[d]
-        if char.through or self.can_move_to(nx, ny, d):
+        if char.through or self.can_move_to(char.x, char.y, d):
             char.x, char.y = nx, ny
             char.step_count += 1
             return True
@@ -1200,7 +1208,7 @@ class ChaosWarriorGame:
                 if ev.page and ev.x == nx and ev.y == ny and ev.page["trigger"] in (1, 2) and ev.priority == 1:
                     self.main_interp = EventInterpreter(self, ev.page["list"], ev.id)
                     return
-            if self.can_move_to(nx, ny, move_dir):
+            if self.can_move_to(self.player.x, self.player.y, move_dir):
                 self.player.x, self.player.y = nx, ny
                 self.steps += 1
 
