@@ -588,8 +588,15 @@ class EventInterpreter:
                     break
                 j -= 1
             return True
-        elif code == 113:
-            self._skip_to_same_indent({413}, indent - 1)
+        elif code == 113:  # Break Loop: find first 413 with indent < current indent (matches rmmz_objects.js)
+            cmds, idx = self.stack[-1]
+            while idx < len(cmds):
+                if cmds[idx]["code"] == 413 and cmds[idx]["indent"] < indent:
+                    self.stack[-1] = (cmds, idx + 1)
+                    break
+                idx += 1
+            else:
+                self.stack[-1] = (cmds, idx)
             return False
         elif code == 115:
             self.stack.clear()
