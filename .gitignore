@@ -1,0 +1,14 @@
+build/
+build_arm/
+dist_arm/
+dl/
+release/
+releases/*.zip
+__pycache__/
+*.pyc
+*.pyxapp
+*.log
+game_data/data/
+game_data/img/
+game_data/audio/
+save/
