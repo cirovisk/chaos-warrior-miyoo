@@ -42,6 +42,7 @@
 static uint8_t g_fb[CW_W * CW_H * 4];
 static int g_frame_count = 0;
 static int g_quit = 0;
+static int g_crt_enabled = 0;
 
 /* Input buttons: 0=up,1=down,2=left,3=right,4=ok,5=cancel,6=menu,7=shift,8=pageup,9=pagedown */
 #define BTN_COUNT 10
@@ -602,9 +603,16 @@ static void platform_present(void) {
     uint32_t row_buf[640];
     for (int dy = 0; dy < 480; dy++) {
         const uint8_t *srow = g_fb + (size_t)g_scale_y[dy] * CW_W * 4;
+        int darken = g_crt_enabled && (dy & 1);
         for (int dx = 0; dx < 640; dx++) {
             const uint8_t *sp = srow + (size_t)g_scale_x[dx] * 4;
-            row_buf[639 - dx] = 0xFF000000U | ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | sp[2];
+            uint32_t r = sp[0], g = sp[1], b = sp[2];
+            if (darken) {
+                r = (r * 200) >> 8;
+                g = (g * 200) >> 8;
+                b = (b * 200) >> 8;
+            }
+            row_buf[639 - dx] = 0xFF000000U | (r << 16) | (g << 8) | b;
         }
         memcpy(fb + (479 - dy) * stride32, row_buf, 640 * 4);
     }
@@ -983,6 +991,13 @@ static PyObject *py_present(PyObject *self, PyObject *Py_UNUSED(i)) {
     return PyLong_FromLong(g_frame_count);
 }
 
+static PyObject *py_set_crt(PyObject *self, PyObject *args) {
+    int en = 0;
+    if (!PyArg_ParseTuple(args, "p", &en)) return NULL;
+    g_crt_enabled = en ? 1 : 0;
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_quit(PyObject *self, PyObject *Py_UNUSED(i)) { g_quit = 1; Py_RETURN_NONE; }
 static PyObject *py_shutdown(PyObject *self, PyObject *Py_UNUSED(i)) { platform_shutdown(); Py_RETURN_NONE; }
 
@@ -1005,6 +1020,7 @@ static PyMethodDef cw_methods[] = {
     {"set_btn", py_set_btn, METH_VARARGS, NULL},
     {"step", py_step, METH_NOARGS, NULL},
     {"present", py_present, METH_NOARGS, NULL},
+    {"set_crt", py_set_crt, METH_VARARGS, NULL},
     {"quit", py_quit, METH_NOARGS, NULL},
     {"shutdown", py_shutdown, METH_NOARGS, NULL},
     {NULL}

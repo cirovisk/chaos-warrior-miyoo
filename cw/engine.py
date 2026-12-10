@@ -2128,9 +2128,7 @@ class ChaosWarriorGame:
                 self._draw_saveload()
             elif self.scene == "shop":
                 self._draw_shop()
-        if self.crt_enabled:
-            for sy in range(0, CW_H, 4):
-                nat.fill_rect(0, sy, CW_W, 1, 0, 0, 0, 48)
+        nat.set_crt(self.crt_enabled)
         if self.flash_timer > 0:
             r, g, b, a = self.flash_rgba
             nat.fill_rect(0, 0, CW_W, CW_H, r, g, b, int(a * self.flash_timer / 15.0))
