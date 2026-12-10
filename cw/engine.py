@@ -329,6 +329,7 @@ class Database:
         self.tilesets = load("Tilesets.json")
         self.common_events = load("CommonEvents.json")
         self.map_infos = load("MapInfos.json")
+        self.animations = load("Animations.json")
         self.exp_tables = {}
         csv_path = os.path.join(app_dir, "data", "actor_exp.csv")
         if os.path.isfile(csv_path):
@@ -367,6 +368,11 @@ class MapEventState:
         self.direction = 2
         self.direction_fix = False
         self.pattern = 1
+        self.original_pattern = 1
+        self.walk_anime = True
+        self.step_anime = False
+        self.anim_count = 0.0
+        self.stop_count = 0
         self.step_count = 0
         self.erased = False
         self.character_name = ""
@@ -379,6 +385,10 @@ class MapEventState:
         self.move_type = 0
         self.move_freq = 3
         self.move_timer = random.randint(20, 90)
+        self.route_list = []
+        self.route_repeat = True
+        self.route_idx = 0
+        self.route_wait = 0
         self.parallel_interp = None
 
     def refresh_page(self, game):
@@ -403,12 +413,22 @@ class MapEventState:
                 self.tile_id = img.get("tileId", 0)
                 self.direction = img.get("direction", 2) or 2
                 self.direction_fix = found.get("directionFix", False)
-                self.pattern = img.get("pattern", 1)
+                self.walk_anime = found.get("walkAnime", True)
+                self.step_anime = found.get("stepAnime", False)
+                self.original_pattern = img.get("pattern", 1)
+                self.pattern = self.original_pattern
+                self.anim_count = 0.0
+                self.stop_count = 0
                 self.priority = found.get("priorityType", 1)
                 self.through = found.get("through", False)
                 self.move_speed = found.get("moveSpeed", 3)
                 self.move_type = found.get("moveType", 0)
                 self.move_freq = found.get("moveFrequency", 3)
+                mr = found.get("moveRoute") or {}
+                self.route_list = mr.get("list", [])
+                self.route_repeat = mr.get("repeat", True)
+                self.route_idx = 0
+                self.route_wait = 0
                 if found["trigger"] == 4:
                     self.parallel_interp = EventInterpreter(game, found["list"], self.id, parallel=True)
 
@@ -734,7 +754,14 @@ class EventInterpreter:
                     elif c == 17: char.direction = 4
                     elif c == 18: char.direction = 6
                     elif c == 19: char.direction = 8
-                    elif c == 29: char.move_speed = mc["parameters"][0]
+                    elif c == 29:
+                        char.move_speed = mc["parameters"][0]
+                        if char is g.player:
+                            g.player_move_speed = mc["parameters"][0]
+                    elif c == 31: char.walk_anime = True
+                    elif c == 32: char.walk_anime = False
+                    elif c == 33: char.step_anime = True
+                    elif c == 34: char.step_anime = False
                     elif c == 35: char.direction_fix = True
                     elif c == 36: char.direction_fix = False
                     elif c == 37: char.through = True
@@ -754,9 +781,14 @@ class EventInterpreter:
         elif code == 211:
             g.player_transparent = (p[0] == 0)
             return False
-        elif code == 212:  # Show Animation
-            g.flash_rgba = (255, 255, 255, 110)
-            g.flash_timer = 10
+        elif code == 212:  # Show Animation on map character
+            ch = g.get_character(p[0], self.event_id)
+            anim_id = p[1] if len(p) > 1 else 1
+            if ch:
+                g.start_map_animation(anim_id, ch.rx * TILE + TILE // 2, ch.ry * TILE + TILE // 2)
+            if len(p) > 2 and p[2]:
+                self.wait_frames = 24
+                return True
             return False
         elif code == 214:
             if self.event_id in g.events:
@@ -929,12 +961,92 @@ class SimpleChar:
         self.direction = 2
         self.direction_fix = False
         self.pattern = 1
+        self.original_pattern = 1
+        self.walk_anime = True
+        self.step_anime = False
+        self.anim_count = 0.0
+        self.stop_count = 0
         self.step_count = 0
         self.through = False
         self.transparent = False
         self.move_speed = 4
         self.character_name = ""
         self.character_index = 0
+
+
+class ActiveAnimation:
+    """Plays an RPG Maker MV/MZ 2D PNG sprite-sheet animation (Animations.json)."""
+    def __init__(self, game, anim_id, x, y, target_enemy_idx=-1):
+        self.game = game
+        self.x = int(x)
+        self.y = int(y)
+        self.target_enemy_idx = target_enemy_idx
+        self.anim = game.db.animations[anim_id] if (0 < anim_id < len(game.db.animations)) else None
+        self.frames = self.anim.get("frames", []) if self.anim else []
+        self.timings = {}
+        if self.anim:
+            for t in self.anim.get("timings", []):
+                self.timings.setdefault(t.get("frame", 0), []).append(t)
+        self.surf1 = game.assets.get_img("animations", self.anim.get("animation1Name", "")) if self.anim else None
+        self.surf2 = game.assets.get_img("animations", self.anim.get("animation2Name", "")) if self.anim else None
+        self.frame_idx = 0
+        self.sub_tick = 0
+        self.frame_rate = 4
+        self.done = (not self.frames)
+        if not self.done:
+            self._trigger_timings(0)
+
+    def _trigger_timings(self, fidx):
+        for t in self.timings.get(fidx, []):
+            se = t.get("se")
+            if se and se.get("name"):
+                self.game.play_se(se)
+            fc = t.get("flashColor")
+            fscope = t.get("flashScope", 0)
+            fdur = max(4, t.get("flashDuration", 4) * 2)
+            if fc and fscope == 2:
+                self.game.flash_rgba = (int(fc[0]), int(fc[1]), int(fc[2]), min(180, int(fc[3])))
+                self.game.flash_timer = fdur
+            elif fscope == 1 and self.target_enemy_idx >= 0 and self.game.battle:
+                if self.target_enemy_idx < len(self.game.battle["enemies"]):
+                    self.game.battle["enemies"][self.target_enemy_idx]["hit_timer"] = max(14, fdur)
+
+    def update(self):
+        if self.done:
+            return
+        self.sub_tick += 1
+        if self.sub_tick >= self.frame_rate:
+            self.sub_tick = 0
+            self.frame_idx += 1
+            if self.frame_idx >= len(self.frames):
+                self.done = True
+            else:
+                self._trigger_timings(self.frame_idx)
+
+    def draw(self, cam_x=0, cam_y=0):
+        if self.done or self.frame_idx >= len(self.frames):
+            return
+        for cell in self.frames[self.frame_idx]:
+            if not cell or len(cell) < 7:
+                continue
+            pat = int(cell[0])
+            if pat < 0:
+                continue
+            surf = self.surf2 if pat >= 100 else self.surf1
+            if not surf:
+                continue
+            cell_sz = 192
+            sx = (pat % 5) * cell_sz
+            sy = ((pat % 100) // 5) * cell_sz
+            if sx >= surf.width or sy >= surf.height:
+                continue
+            cx = int(self.x - cam_x + cell[1])
+            cy = int(self.y - cam_y + cell[2])
+            scale = max(10, int(cell[3])) / 100.0
+            dw = max(1, int(cell_sz * scale))
+            dh = max(1, int(cell_sz * scale))
+            op = max(0, min(255, int(cell[6])))
+            nat.blit_scaled(surf, cx - dw // 2, cy - dh // 2, dw, dh, sx, sy, cell_sz, cell_sz, op, 0xFFFFFF)
 
 
 class ChaosWarriorGame:
@@ -958,7 +1070,7 @@ class ChaosWarriorGame:
 
         self.player = SimpleChar(self.db.system["startX"], self.db.system["startY"])
         self.player_transparent = False
-        self.player_move_speed = 4.5
+        self.player_move_speed = 4
         self.always_dash = False
         self.command_remember = False
         self.menu_enabled = True
@@ -996,9 +1108,11 @@ class ChaosWarriorGame:
         self.events = {}
         self.parallel_ce = {}
         self.pictures = {}
+        self.map_anims = []
         self.fade_alpha = 0
         self.flash_rgba = (255, 255, 255, 0)
         self.flash_timer = 0
+        self.battle_shake = 0
         self.cur_bgm = ""
         self.cur_bgm_obj = None
         self.saved_bgm = None
@@ -1511,6 +1625,33 @@ class ChaosWarriorGame:
             return True
         return False
 
+    def start_map_animation(self, anim_id, x, y):
+        a = ActiveAnimation(self, anim_id, x, y)
+        if not a.done:
+            self.map_anims.append(a)
+
+    def _update_char_anim(self, ch, moving, dashing=False):
+        real_speed = ch.move_speed + (1.0 if dashing else 0.0)
+        wait = max(3.0, (9.0 - real_speed) * 3.0)
+        if moving:
+            ch.stop_count = 0
+            if ch.walk_anime:
+                ch.anim_count += 1.5
+                if ch.anim_count >= wait:
+                    ch.anim_count = 0.0
+                    ch.pattern = (ch.pattern + 1) % 4
+        else:
+            ch.stop_count += 1
+            if ch.step_anime:
+                ch.anim_count += 1.0
+                if ch.anim_count >= wait:
+                    ch.anim_count = 0.0
+                    ch.pattern = (ch.pattern + 1) % 4
+            elif ch.pattern != ch.original_pattern:
+                if ch.stop_count > 3:
+                    ch.pattern = ch.original_pattern
+                    ch.anim_count = 0.0
+
     def start_battle(self, troop_id, can_escape=True, can_lose=False):
         if troop_id <= 0 or troop_id >= len(self.db.troops) or not self.db.troops[troop_id]:
             return
@@ -1528,13 +1669,15 @@ class ChaosWarriorGame:
                     "exp": ed["exp"], "gold": ed["gold"], "actions": ed.get("actions", []),
                     "dropItems": ed.get("dropItems", []),
                     "states": set(), "alive": True,
+                    "hit_timer": 0, "atk_flash": 0, "death_fade": 0,
                 })
         bg_name = self.battleback1 or self.map_data.get("battleback1Name", "") or self.db.system.get("battleback1Name", "")
         self.battle = {
             "enemies": enemies, "can_escape": can_escape, "can_lose": can_lose,
             "bg": self.assets.get_img("battlebacks1", bg_name),
             "phase": "cmd", "actor_idx": 0, "cmd_idx": 0, "target_idx": 0,
-            "sub_list": [], "sub_idx": 0, "pending_actions": [],
+            "sub_list": [], "sub_idx": 0, "pending_kind": ("attack", None),
+            "queue": [], "anim_wait": 0, "active_anims": [],
             "log": [f"{enemies[0]['name']} appeared!" if len(enemies) == 1 else f"{len(enemies)} enemies appeared!"],
             "result": 0,
         }
@@ -1557,8 +1700,89 @@ class ChaosWarriorGame:
         elif self.scene == "battle":
             self._update_battle()
 
+    def _update_map_anims_and_npcs(self, allow_autonomous=True):
+        # Update map animations (code 212)
+        for a in self.map_anims:
+            a.update()
+        self.map_anims = [a for a in self.map_anims if not a.done]
+
+        # Update ALL NPC animations (stepAnime + walkAnime + calibrated RPGM speed)
+        for ev in self.events.values():
+            if not ev.page:
+                continue
+            ev_moving = abs(ev.rx - ev.x) > 0.005 or abs(ev.ry - ev.y) > 0.005
+            if ev_moving:
+                sp = (2.0 ** ev.move_speed) / 256.0
+                ev.rx = ev.x if abs(ev.x - ev.rx) <= sp else ev.rx + math.copysign(sp, ev.x - ev.rx)
+                ev.ry = ev.y if abs(ev.y - ev.ry) <= sp else ev.ry + math.copysign(sp, ev.y - ev.ry)
+                self._update_char_anim(ev, True, False)
+            else:
+                self._update_char_anim(ev, False, False)
+                if not allow_autonomous or ev.move_type == 0:
+                    continue
+                if ev.route_wait > 0:
+                    ev.route_wait -= 1
+                    continue
+                stop_thresh = max(0, (5 - ev.move_freq) * 30)
+                if ev.stop_count < stop_thresh:
+                    continue
+                if ev.move_type == 1:
+                    ev.stop_count = 0
+                    r = random.randint(0, 5)
+                    if r < 4:
+                        d = (2, 4, 6, 8)[r]
+                        nx, ny = ev.x + DIR_DX[d], ev.y + DIR_DY[d]
+                        if not (nx == self.player.x and ny == self.player.y) and (ev.through or self.can_move_to(ev.x, ev.y, d)):
+                            if not ev.direction_fix: ev.direction = d
+                            ev.x, ev.y = nx, ny
+                elif ev.move_type == 2:
+                    ev.stop_count = 0
+                    dx_p, dy_p = self.player.x - ev.x, self.player.y - ev.y
+                    dirs = []
+                    if abs(dx_p) >= abs(dy_p):
+                        if dx_p != 0: dirs.append(6 if dx_p > 0 else 4)
+                        if dy_p != 0: dirs.append(2 if dy_p > 0 else 8)
+                    else:
+                        if dy_p != 0: dirs.append(2 if dy_p > 0 else 8)
+                        if dx_p != 0: dirs.append(6 if dx_p > 0 else 4)
+                    for d in dirs:
+                        nx, ny = ev.x + DIR_DX[d], ev.y + DIR_DY[d]
+                        if not (nx == self.player.x and ny == self.player.y) and (ev.through or self.can_move_to(ev.x, ev.y, d)):
+                            if not ev.direction_fix: ev.direction = d
+                            ev.x, ev.y = nx, ny
+                            break
+                elif ev.move_type == 3 and ev.route_list:
+                    if ev.route_idx >= len(ev.route_list):
+                        if ev.route_repeat:
+                            ev.route_idx = 0
+                        else:
+                            continue
+                    mc = ev.route_list[ev.route_idx]
+                    c = mc.get("code", 0)
+                    if c == 0:
+                        if ev.route_repeat:
+                            ev.route_idx = 0
+                        continue
+                    ev.stop_count = 0
+                    if c in (1, 2, 3, 4):
+                        d = {1: 2, 2: 4, 3: 6, 4: 8}[c]
+                        nx, ny = ev.x + DIR_DX[d], ev.y + DIR_DY[d]
+                        if not (nx == self.player.x and ny == self.player.y) and (ev.through or self.can_move_to(ev.x, ev.y, d)):
+                            if not ev.direction_fix: ev.direction = d
+                            ev.x, ev.y = nx, ny
+                            ev.route_idx += 1
+                    elif c == 15:
+                        ev.route_wait = mc.get("parameters", [30])[0]
+                        ev.route_idx += 1
+                    elif c in (16, 17, 18, 19):
+                        ev.direction = {16: 2, 17: 4, 18: 6, 19: 8}[c]
+                        ev.route_idx += 1
+                    else:
+                        ev.route_idx += 1
+
     def _update_map(self):
         if self.num_input_active:
+            self._update_map_anims_and_npcs(False)
             if nat.btnp(BTN_LEFT): self.num_cursor = (self.num_cursor - 1) % len(self.num_digits)
             elif nat.btnp(BTN_RIGHT): self.num_cursor = (self.num_cursor + 1) % len(self.num_digits)
             elif nat.btnp(BTN_UP): self.num_digits[self.num_cursor] = (self.num_digits[self.num_cursor] + 1) % 10
@@ -1572,6 +1796,7 @@ class ChaosWarriorGame:
             return
 
         if self.choice_active:
+            self._update_map_anims_and_npcs(False)
             if nat.btnp(BTN_UP): self.choice_idx = (self.choice_idx - 1) % len(self.choices)
             elif nat.btnp(BTN_DOWN): self.choice_idx = (self.choice_idx + 1) % len(self.choices)
             elif nat.btnp(BTN_OK):
@@ -1583,6 +1808,7 @@ class ChaosWarriorGame:
             return
 
         if self.msg_active:
+            self._update_map_anims_and_npcs(False)
             if nat.btnp(BTN_OK) or nat.btnp(BTN_CANCEL):
                 self.msg_active = False
             return
@@ -1611,48 +1837,41 @@ class ChaosWarriorGame:
                     self.main_interp = EventInterpreter(self, ev.page["list"], ev.id)
                     break
 
+        event_running = (self.main_interp is not None)
         if self.main_interp:
             self.main_interp.update()
             if self.main_interp.done:
                 self.main_interp = None
+
+        self._update_map_anims_and_npcs(not event_running)
+
+        if event_running:
             return
 
-        # Random NPC movement (move_type == 1)
-        for ev in self.events.values():
-            if not ev.page or ev.move_type != 1:
-                continue
-            if abs(ev.rx - ev.x) > 0.01 or abs(ev.ry - ev.y) > 0.01:
-                sp = 0.06
-                ev.rx = ev.x if abs(ev.x - ev.rx) <= sp else ev.rx + math.copysign(sp, ev.x - ev.rx)
-                ev.ry = ev.y if abs(ev.y - ev.ry) <= sp else ev.ry + math.copysign(sp, ev.y - ev.ry)
-                ev.pattern = (self.anim_tick // 10) % 4
-            else:
-                ev.move_timer -= 1
-                if ev.move_timer <= 0:
-                    ev.move_timer = random.randint(45, 130)
-                    d = random.choice((2, 4, 6, 8))
-                    nx, ny = ev.x + DIR_DX[d], ev.y + DIR_DY[d]
-                    if not (nx == self.player.x and ny == self.player.y) and self.can_move_to(ev.x, ev.y, d):
-                        if not ev.direction_fix: ev.direction = d
-                        ev.x, ev.y = nx, ny
-
-        # Smooth player movement (real 2x RPG Maker MZ dash speed + alwaysDash support)
+        # Smooth player movement (authentic RPG Maker MZ speed = 2^moveSpeed / 256)
+        self.player.move_speed = self.player_move_speed
         dash_btn = nat.btn(BTN_SHIFT) or nat.btn(BTN_CANCEL)
         dashing = (not dash_btn) if self.always_dash else dash_btn
         if self.current_vehicle >= 0:
             dashing = False
-        base_spd = 0.11 * (2.0 ** ((self.player_move_speed - 4.0) * 0.5))
-        spd = min(0.35, base_spd * (2.0 if dashing else 1.0))
-        moving = abs(self.player.rx - self.player.x) > 0.01 or abs(self.player.ry - self.player.y) > 0.01
+        eff_speed = self.player_move_speed + (1.0 if dashing else 0.0)
+        spd = min(0.25, (2.0 ** eff_speed) / 256.0)
+        moving = abs(self.player.rx - self.player.x) > 0.005 or abs(self.player.ry - self.player.y) > 0.005
         if moving:
             dx = self.player.x - self.player.rx
             dy = self.player.y - self.player.ry
             self.player.rx = self.player.x if abs(dx) <= spd else self.player.rx + math.copysign(spd, dx)
             self.player.ry = self.player.y if abs(dy) <= spd else self.player.ry + math.copysign(spd, dy)
-            self.player.pattern = (self.anim_tick // (4 if dashing else 8)) % 4
-            if abs(self.player.rx - self.player.x) <= 0.01 and abs(self.player.ry - self.player.y) <= 0.01:
+            self._update_char_anim(self.player, True, dashing)
+            if abs(self.player.rx - self.player.x) <= 0.005 and abs(self.player.ry - self.player.y) <= 0.005:
+                self.player.rx, self.player.ry = float(self.player.x), float(self.player.y)
                 self._on_player_step_complete()
-            return
+                if self.scene != "map" or self.main_interp:
+                    return
+            else:
+                return
+        else:
+            self._update_char_anim(self.player, False, False)
 
         if self.menu_enabled and nat.btnp(BTN_MENU):
             self.scene = "menu"
@@ -1911,8 +2130,51 @@ class ChaosWarriorGame:
                 self.gold += obj["price"] // 2
                 self.gain_item(kind, gid, -1)
 
+    def _enemy_screen_pos(self, e):
+        surf = self.assets.get_img("enemies", e["battler"])
+        sw = surf.width if surf else 64
+        sh = surf.height if surf else 64
+        vx = int(288 + (e["x"] / float(CW_W)) * 504)
+        vy = int(340 + (e["y"] - 436) * 0.6)
+        ex = max(284, min(CW_W - sw - 12, vx - sw // 2))
+        ey = max(96, min(410 - sh, vy - sh))
+        return ex + sw // 2, ey + sh // 2
+
+    def _resolve_anim_id(self, action_obj, actor=None):
+        aid = action_obj.get("animationId", 0) if action_obj else 0
+        if aid < 0 and actor is not None:
+            wid = actor.equips[0] if actor.equips else 0
+            if wid > 0 and wid < len(self.db.weapons) and self.db.weapons[wid]:
+                aid = self.db.weapons[wid].get("animationId", 6)
+            else:
+                aid = 6
+        return aid if aid > 0 else 1
+
     def _update_battle(self):
         b = self.battle
+        if self.battle_shake > 0:
+            self.battle_shake -= 1
+        for e in b["enemies"]:
+            if e["hit_timer"] > 0: e["hit_timer"] -= 1
+            if e["atk_flash"] > 0: e["atk_flash"] -= 1
+            if e["death_fade"] > 0: e["death_fade"] -= 1
+        for a in b["active_anims"]:
+            a.update()
+        b["active_anims"] = [a for a in b["active_anims"] if not a.done]
+
+        if b["phase"] == "anim":
+            if b["active_anims"] or b["anim_wait"] > 0:
+                if b["anim_wait"] > 0:
+                    b["anim_wait"] -= 1
+                return
+            if b["queue"]:
+                step_fn = b["queue"].pop(0)
+                step_fn()
+                return
+            if b["phase"] == "anim":
+                b["phase"] = "cmd"
+            return
+
         if b["phase"] == "end":
             if nat.btnp(BTN_OK) or nat.btnp(BTN_CANCEL):
                 self.last_battle_result = b["result"]
@@ -1964,14 +2226,13 @@ class ChaosWarriorGame:
                 sk = b["sub_list"][b["sub_idx"]]
                 ac = self.actors[self.party[0]]
                 if ac.mp >= sk.get("mpCost", 0):
-                    if sk["scope"] in (1,):  # Single enemy
+                    if sk["scope"] in (1,):
                         alive = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
                         b["target_idx"] = alive[0] if alive else 0
                         b["pending_kind"] = ("skill", sk)
                         b["phase"] = "target"
                     else:
                         self._execute_battle_turn(("skill", sk, 0))
-                        if b["phase"] != "end": b["phase"] = "cmd"
 
         elif b["phase"] == "item":
             if nat.btnp(BTN_CANCEL): b["phase"] = "cmd"
@@ -1980,7 +2241,6 @@ class ChaosWarriorGame:
             elif nat.btnp(BTN_OK):
                 it, _ = b["sub_list"][b["sub_idx"]]
                 self._execute_battle_turn(("item", it, 0))
-                if b["phase"] != "end": b["phase"] = "cmd"
 
         elif b["phase"] == "target":
             alive = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
@@ -1994,7 +2254,6 @@ class ChaosWarriorGame:
             elif nat.btnp(BTN_OK):
                 kind, obj = b["pending_kind"]
                 self._execute_battle_turn((kind, obj, b["target_idx"]))
-                if b["phase"] != "end": b["phase"] = "cmd"
 
     def _apply_skill_or_item(self, user_proxy, user_name, action_obj, targets_enemies, targets_allies, log):
         dmg_info = action_obj.get("damage", {})
@@ -2039,34 +2298,14 @@ class ChaosWarriorGame:
         b = self.battle
         kind, obj, tidx = player_action
         b["log"] = []
+        b["queue"] = []
+        b["phase"] = "anim"
         guarding = (kind == "guard")
+        pace = max(14, int(self.battle_log_speed * 0.65))
 
-        # Party actions
-        for p_idx, aid in enumerate(self.party):
-            ac = self.actors[aid]
-            if ac.hp <= 0:
-                continue
-            target_e = b["enemies"][tidx] if (0 <= tidx < len(b["enemies"]) and b["enemies"][tidx]["alive"]) else next((e for e in b["enemies"] if e["alive"]), None)
-            if not target_e:
-                break
-            if p_idx == 0 and kind == "guard":
-                b["log"].append(f"{ac.name} defends!")
-            elif p_idx == 0 and kind == "skill" and obj:
-                ac.mp = max(0, ac.mp - obj.get("mpCost", 0))
-                scope = obj.get("scope", 1)
-                t_en = [e for e in b["enemies"] if e["alive"]] if scope in (2, 3, 4, 5, 6) else [target_e]
-                t_al = [self.actors[a] for a in self.party] if scope in (8, 10, 13) else [ac]
-                self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, t_en, t_al, b["log"])
-            elif p_idx == 0 and kind == "item" and obj:
-                if obj.get("consumable", True):
-                    self.gain_item("item", obj["id"], -1)
-                self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, [target_e], [self.actors[a] for a in self.party], b["log"])
-            else:
-                atk_skill = self.db.skills[1] if len(self.db.skills) > 1 and self.db.skills[1] else {"name": "Attack", "damage": {"type": 1, "formula": "a.atk * 4 - b.def * 2", "variance": 15}}
-                self._apply_skill_or_item(ac.as_proxy(), ac.name, atk_skill, [target_e], [ac], b["log"])
-
-        # Victory check
-        if not any(e["alive"] for e in b["enemies"]):
+        def check_victory():
+            if any(e["alive"] for e in b["enemies"]):
+                return False
             exp = sum(e["exp"] for e in b["enemies"])
             gold = sum(e["gold"] for e in b["enemies"])
             self.gold += gold
@@ -2083,38 +2322,109 @@ class ChaosWarriorGame:
                 self.play_me(self.victory_me)
             b["result"] = 0
             b["phase"] = "end"
-            return
+            b["queue"].clear()
+            return True
 
-        # Enemies act using real enemy action lists
-        for e in b["enemies"]:
-            if not e["alive"]:
-                continue
-            living = [self.actors[aid] for aid in self.party if self.actors[aid].hp > 0]
-            if not living:
-                break
-            ac = random.choice(living)
-            acts = e.get("actions", [])
-            sid = random.choice(acts)["skillId"] if acts else 1
-            sk = self.db.skills[sid] if 0 < sid < len(self.db.skills) and self.db.skills[sid] else None
-            if sk and sk["damage"]["type"] in (1, 5):
-                dmg = eval_damage_formula(sk["damage"]["formula"], FormulaProxy(e), ac.as_proxy(), self.variables)
-                dmg = max(1, int(dmg * random.uniform(0.85, 1.15)))
-                if guarding: dmg = max(1, dmg // 2)
-                ac.hp = max(0, ac.hp - dmg)
-                b["log"].append(f"{e['name']} uses {sk['name']}! {dmg} dmg to {ac.name}!")
-            else:
-                dmg = max(1, int((e["atk"] * 4 - ac.def_ * 2) * random.uniform(0.85, 1.15)))
-                if guarding: dmg = max(1, dmg // 2)
-                ac.hp = max(0, ac.hp - dmg)
-                b["log"].append(f"{e['name']} hits {ac.name} for {dmg}!")
+        # Queue each party member's action sequentially with real sprite animations
+        for p_idx, aid in enumerate(self.party):
+            def make_party_step(p_idx=p_idx, aid=aid):
+                def step():
+                    if b["phase"] == "end":
+                        return
+                    ac = self.actors[aid]
+                    if ac.hp <= 0:
+                        return
+                    t_i = tidx if (0 <= tidx < len(b["enemies"]) and b["enemies"][tidx]["alive"]) else next((i for i, e in enumerate(b["enemies"]) if e["alive"]), -1)
+                    if t_i < 0:
+                        check_victory()
+                        return
+                    target_e = b["enemies"][t_i]
+                    if p_idx == 0 and kind == "guard":
+                        b["log"].append(f"{ac.name} defends!")
+                        b["anim_wait"] = pace
+                    elif p_idx == 0 and kind == "skill" and obj:
+                        ac.mp = max(0, ac.mp - obj.get("mpCost", 0))
+                        scope = obj.get("scope", 1)
+                        t_en_idx = [i for i, e in enumerate(b["enemies"]) if e["alive"]] if scope in (2, 3, 4, 5, 6) else [t_i]
+                        t_en = [b["enemies"][i] for i in t_en_idx]
+                        t_al = [self.actors[a] for a in self.party] if scope in (8, 10, 13) else [ac]
+                        anim_id = self._resolve_anim_id(obj, ac)
+                        if obj["damage"]["type"] in (1, 2, 5, 6):
+                            for ei in t_en_idx:
+                                cx, cy = self._enemy_screen_pos(b["enemies"][ei])
+                                b["active_anims"].append(ActiveAnimation(self, anim_id, cx, cy, ei))
+                                b["enemies"][ei]["hit_timer"] = 16
+                        else:
+                            b["active_anims"].append(ActiveAnimation(self, anim_id, CW_W // 2, CW_H - 120, -1))
+                        self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, t_en, t_al, b["log"])
+                        for e in t_en:
+                            if not e["alive"]: e["death_fade"] = 16
+                        b["anim_wait"] = pace
+                    elif p_idx == 0 and kind == "item" and obj:
+                        if obj.get("consumable", True):
+                            self.gain_item("item", obj["id"], -1)
+                        anim_id = self._resolve_anim_id(obj, ac)
+                        b["active_anims"].append(ActiveAnimation(self, anim_id, CW_W // 2, CW_H - 120, -1))
+                        self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, [target_e], [self.actors[a] for a in self.party], b["log"])
+                        b["anim_wait"] = pace
+                    else:
+                        atk_skill = self.db.skills[1] if len(self.db.skills) > 1 and self.db.skills[1] else {"name": "Attack", "animationId": -1, "damage": {"type": 1, "formula": "a.atk * 4 - b.def * 2", "variance": 15}}
+                        anim_id = self._resolve_anim_id(atk_skill, ac)
+                        cx, cy = self._enemy_screen_pos(target_e)
+                        b["active_anims"].append(ActiveAnimation(self, anim_id, cx, cy, t_i))
+                        target_e["hit_timer"] = 16
+                        self._apply_skill_or_item(ac.as_proxy(), ac.name, atk_skill, [target_e], [ac], b["log"])
+                        if not target_e["alive"]: target_e["death_fade"] = 16
+                        b["anim_wait"] = pace
+                    check_victory()
+                return step
+            b["queue"].append(make_party_step())
 
-        if not any(self.actors[aid].hp > 0 for aid in self.party):
-            b["log"].append("Party defeated...")
-            b["result"] = 2
-            if not b["can_lose"]:
-                for aid in self.party:
-                    self.actors[aid].recover_all()
-            b["phase"] = "end"
+        # Queue each enemy's action sequentially with telegraph flash + screen shake
+        for e_idx in range(len(b["enemies"])):
+            def make_enemy_step(e_idx=e_idx):
+                def step():
+                    if b["phase"] == "end":
+                        return
+                    e = b["enemies"][e_idx]
+                    if not e["alive"]:
+                        return
+                    living = [self.actors[aid] for aid in self.party if self.actors[aid].hp > 0]
+                    if not living:
+                        return
+                    ac = random.choice(living)
+                    acts = e.get("actions", [])
+                    sid = random.choice(acts)["skillId"] if acts else 1
+                    sk = self.db.skills[sid] if 0 < sid < len(self.db.skills) and self.db.skills[sid] else None
+                    e["atk_flash"] = 14
+                    self.battle_shake = 10
+                    self.flash_rgba = (255, 60, 60, 110)
+                    self.flash_timer = 10
+                    if sk and sk["damage"]["type"] in (1, 5):
+                        anim_id = self._resolve_anim_id(sk)
+                        b["active_anims"].append(ActiveAnimation(self, anim_id, 540, 260, -1))
+                        dmg = eval_damage_formula(sk["damage"]["formula"], FormulaProxy(e), ac.as_proxy(), self.variables)
+                        dmg = max(1, int(dmg * random.uniform(0.85, 1.15)))
+                        if guarding: dmg = max(1, dmg // 2)
+                        ac.hp = max(0, ac.hp - dmg)
+                        b["log"].append(f"{e['name']} uses {sk['name']}! {dmg} dmg to {ac.name}!")
+                    else:
+                        b["active_anims"].append(ActiveAnimation(self, 1, 540, 260, -1))
+                        dmg = max(1, int((e["atk"] * 4 - ac.def_ * 2) * random.uniform(0.85, 1.15)))
+                        if guarding: dmg = max(1, dmg // 2)
+                        ac.hp = max(0, ac.hp - dmg)
+                        b["log"].append(f"{e['name']} hits {ac.name} for {dmg}!")
+                    b["anim_wait"] = pace
+                    if not any(self.actors[aid].hp > 0 for aid in self.party):
+                        b["log"].append("Party defeated...")
+                        b["result"] = 2
+                        if not b["can_lose"]:
+                            for aid in self.party:
+                                self.actors[aid].recover_all()
+                        b["phase"] = "end"
+                        b["queue"].clear()
+                return step
+            b["queue"].append(make_enemy_step())
 
     def draw(self):
         nat.clear(0, 0, 0)
@@ -2203,6 +2513,10 @@ class ChaosWarriorGame:
 
         for layer in (0, 1, 2, 3):
             nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, layer, self.tileset_surfs, af, self.tileset_flags, 1)
+
+        # Draw active map animations (code 212)
+        for a in self.map_anims:
+            a.draw(cam_x, cam_y)
 
         for pid in sorted(self.pictures.keys()):
             pic = self.pictures[pid]
@@ -2355,23 +2669,34 @@ class ChaosWarriorGame:
 
     def _draw_battle(self):
         b = self.battle
+        shake_x = random.randint(-6, 6) if self.battle_shake > 0 else 0
+        shake_y = random.randint(-4, 4) if self.battle_shake > 0 else 0
         if b["bg"]:
-            nat.blit_scaled(b["bg"], 0, 0, CW_W, CW_H, 0, 0, b["bg"].width, b["bg"].height, 255, 0xFFFFFF)
+            nat.blit_scaled(b["bg"], shake_x, shake_y, CW_W, CW_H, 0, 0, b["bg"].width, b["bg"].height, 255, 0xFFFFFF)
 
-        # Draw enemies cleanly centered inside the battle viewport (x=280..800, y=96..412)
-        alive_idx = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
-        for slot_pos, idx in enumerate(alive_idx):
-            e = b["enemies"][idx]
+        # Draw enemies with hit blink/shake, attack telegraph flash, and defeat fade-out
+        for idx, e in enumerate(b["enemies"]):
+            if not e["alive"] and e["death_fade"] <= 0:
+                continue
             surf = self.assets.get_img("enemies", e["battler"])
             if surf:
-                # Map RPG Maker troop x (0..816) into the right battle viewport (280..800)
                 vx = int(288 + (e["x"] / float(CW_W)) * 504)
                 vy = int(340 + (e["y"] - 436) * 0.6)
-                ex = max(284, min(CW_W - surf.width - 12, vx - surf.width // 2))
-                ey = max(96, min(410 - surf.height, vy - surf.height))
-                nat.blit(surf, ex, ey, 0, 0, surf.width, surf.height, 255, 0xFFFFFF)
-                if b["phase"] == "target" and idx == b["target_idx"]:
+                ex = max(284, min(CW_W - surf.width - 12, vx - surf.width // 2)) + shake_x
+                ey = max(96, min(410 - surf.height, vy - surf.height)) + shake_y
+                if e["hit_timer"] > 0:
+                    ex += (-5 if (e["hit_timer"] & 2) else 5)
+                    if (e["hit_timer"] & 2):
+                        continue  # Classic NES hit blink
+                op = int(255 * e["death_fade"] / 16.0) if (not e["alive"]) else 255
+                tint = 0xFFFF80 if (e["atk_flash"] > 0 and (e["atk_flash"] & 2)) else 0xFFFFFF
+                nat.blit(surf, ex, ey, 0, 0, surf.width, surf.height, op, tint)
+                if b["phase"] == "target" and idx == b["target_idx"] and e["alive"]:
                     self.assets.draw_text("v " + e["name"], max(284, ex), max(92, ey - 24), 0xFFFF40)
+
+        # Draw active RPG Maker battle sprite animations (Animations.json)
+        for a in b["active_anims"]:
+            a.draw(0, 0)
 
         # Top battle log (fits inside Chaos Warrior's baked top frame y=8..76)
         nat.fill_rect(14, 12, CW_W - 28, 66, 0, 0, 0, 220)

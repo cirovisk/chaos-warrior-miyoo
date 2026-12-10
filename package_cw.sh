@@ -24,8 +24,8 @@ export PYTHONHOME="$RUNTIME_DIR/python3"
 export PYTHONPATH="$GAME_DIR"
 export PYTHONDONTWRITEBYTECODE=1
 
-if [ -f /mnt/SDCARD/.tmp_update/lib/libpadsp.so ]; then
-    export LD_PRELOAD="/mnt/SDCARD/.tmp_update/lib/libpadsp.so${LD_PRELOAD:+:$LD_PRELOAD}"
+if [ -f /mnt/SDCARD/miyoo/lib/libpadsp.so ]; then
+    export LD_PRELOAD="/mnt/SDCARD/miyoo/lib/libpadsp.so${LD_PRELOAD:+:$LD_PRELOAD}"
 elif [ -f /customer/lib/libpadsp.so ]; then
     export LD_PRELOAD="/customer/lib/libpadsp.so${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
