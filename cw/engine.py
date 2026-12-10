@@ -952,6 +952,7 @@ class ChaosWarriorGame:
         self.player = SimpleChar(self.db.system["startX"], self.db.system["startY"])
         self.player_transparent = False
         self.player_move_speed = 4.5
+        self.always_dash = False
         self.menu_enabled = True
         self.save_enabled = True
         self.encounter_enabled = True
@@ -1224,6 +1225,10 @@ class ChaosWarriorGame:
             self.crt_enabled = True
         elif "setCRTEffects(false)" in s:
             self.crt_enabled = False
+        elif "alwaysDash = true" in s:
+            self.always_dash = True
+        elif "alwaysDash = false" in s:
+            self.always_dash = False
         elif "bgmVolume" in s and "value(" in s:
             m = re.search(r"value\((\d+)\)", s)
             if m: self.bgm_volume = self.variables.get(int(m.group(1)), 70)
@@ -1574,20 +1579,25 @@ class ChaosWarriorGame:
                         if not ev.direction_fix: ev.direction = d
                         ev.x, ev.y = nx, ny
 
-        # Smooth player movement
-        spd = 0.14 if nat.btn(BTN_SHIFT) else 0.10
+        # Smooth player movement (real 2x RPG Maker MZ dash speed + alwaysDash support)
+        dash_btn = nat.btn(BTN_SHIFT) or nat.btn(BTN_CANCEL)
+        dashing = (not dash_btn) if self.always_dash else dash_btn
+        if self.current_vehicle >= 0:
+            dashing = False
+        base_spd = 0.11 * (2.0 ** ((self.player_move_speed - 4.0) * 0.5))
+        spd = min(0.35, base_spd * (2.0 if dashing else 1.0))
         moving = abs(self.player.rx - self.player.x) > 0.01 or abs(self.player.ry - self.player.y) > 0.01
         if moving:
             dx = self.player.x - self.player.rx
             dy = self.player.y - self.player.ry
             self.player.rx = self.player.x if abs(dx) <= spd else self.player.rx + math.copysign(spd, dx)
             self.player.ry = self.player.y if abs(dy) <= spd else self.player.ry + math.copysign(spd, dy)
-            self.player.pattern = (self.anim_tick // 8) % 4
+            self.player.pattern = (self.anim_tick // (4 if dashing else 8)) % 4
             if abs(self.player.rx - self.player.x) <= 0.01 and abs(self.player.ry - self.player.y) <= 0.01:
                 self._on_player_step_complete()
             return
 
-        if self.menu_enabled and (nat.btnp(BTN_MENU) or nat.btnp(BTN_CANCEL)):
+        if self.menu_enabled and nat.btnp(BTN_MENU):
             self.scene = "menu"
             self.menu_idx = 0
             self.menu_sub = None

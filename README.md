@@ -26,7 +26,7 @@ A lightweight native C + Python 3.12 runtime for **Chaos Warrior** (RPG Maker MZ
 | :--- | :--- |
 | **D-Pad** | Move / Navigate |
 | **A** | Confirm / Interact |
-| **B** | Cancel / Menu |
+| **B** | Cancel / Dash (hold while moving) |
 | **X / Start** | Open Menu |
 | **Y** | Dash |
 | **Menu + Select** | Exit cleanly back to OnionOS |
