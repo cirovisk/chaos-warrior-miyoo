@@ -953,6 +953,7 @@ class ChaosWarriorGame:
         self.player_transparent = False
         self.player_move_speed = 4.5
         self.always_dash = False
+        self.command_remember = False
         self.menu_enabled = True
         self.save_enabled = True
         self.encounter_enabled = True
@@ -962,6 +963,7 @@ class ChaosWarriorGame:
         self.bgm_volume = 70
         self.se_volume = 80
         self.battle_log_speed = 40
+        self._load_config()
 
         # Vehicles (0=boat, 1=ship, 2=airship)
         self.vehicles = {}
@@ -1229,12 +1231,60 @@ class ChaosWarriorGame:
             self.always_dash = True
         elif "alwaysDash = false" in s:
             self.always_dash = False
+        elif "commandRemember = true" in s:
+            self.command_remember = True
+        elif "commandRemember = false" in s:
+            self.command_remember = False
+        elif "battleLogSpeed" in s:
+            m = re.search(r"battleLogSpeed\s*=\s*(\d+)", s)
+            if m: self.battle_log_speed = int(m.group(1))
+        elif "ConfigManager.save" in s:
+            self._save_config()
         elif "bgmVolume" in s and "value(" in s:
             m = re.search(r"value\((\d+)\)", s)
-            if m: self.bgm_volume = self.variables.get(int(m.group(1)), 70)
+            if m:
+                self.bgm_volume = max(0, min(100, self.variables.get(int(m.group(1)), 70)))
+                self._refresh_bgm_volume()
         elif ("bgsVolume" in s or "seVolume" in s) and "value(" in s:
             m = re.search(r"value\((\d+)\)", s)
-            if m: self.se_volume = self.variables.get(int(m.group(1)), 80)
+            if m: self.se_volume = max(0, min(100, self.variables.get(int(m.group(1)), 80)))
+
+    def _load_config(self):
+        p = os.path.join(self.save_dir, "config.json")
+        if not os.path.isfile(p):
+            return
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                c = json.load(f)
+            self.always_dash = bool(c.get("always_dash", self.always_dash))
+            self.command_remember = bool(c.get("command_remember", self.command_remember))
+            self.bgm_volume = int(c.get("bgm_volume", self.bgm_volume))
+            self.se_volume = int(c.get("se_volume", self.se_volume))
+            self.battle_log_speed = int(c.get("battle_log_speed", self.battle_log_speed))
+            self.crt_enabled = bool(c.get("crt_enabled", self.crt_enabled))
+        except Exception:
+            pass
+
+    def _save_config(self):
+        p = os.path.join(self.save_dir, "config.json")
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "always_dash": self.always_dash,
+                    "command_remember": self.command_remember,
+                    "bgm_volume": self.bgm_volume,
+                    "se_volume": self.se_volume,
+                    "battle_log_speed": self.battle_log_speed,
+                    "crt_enabled": self.crt_enabled,
+                }, f)
+        except Exception:
+            pass
+
+    def _refresh_bgm_volume(self):
+        if self.cur_bgm_obj:
+            old = self.cur_bgm
+            self.cur_bgm = ""
+            self.play_bgm(self.cur_bgm_obj if isinstance(self.cur_bgm_obj, dict) else old)
 
     def exec_plugin_cmd(self, p):
         if len(p) < 2:
@@ -1683,7 +1733,7 @@ class ChaosWarriorGame:
         return res
 
     def _update_menu(self):
-        opts = ["Items", "Skills", "Equip", "Status", "Save", "Load", "Quit"]
+        opts = ["Items", "Skills", "Equip", "Status", "Options", "Save", "Load", "Quit"]
         if self.menu_sub is None:
             if nat.btnp(BTN_UP): self.menu_idx = (self.menu_idx - 1) % len(opts)
             elif nat.btnp(BTN_DOWN): self.menu_idx = (self.menu_idx + 1) % len(opts)
@@ -1701,6 +1751,30 @@ class ChaosWarriorGame:
                     self.equip_slot_idx = 0
                     self.equip_picking = False
         else:
+            if self.menu_sub == "Options":
+                opt_count = 6
+                if nat.btnp(BTN_CANCEL):
+                    self._save_config()
+                    self.menu_sub = None
+                elif nat.btnp(BTN_UP): self.menu_sub_idx = (self.menu_sub_idx - 1) % opt_count
+                elif nat.btnp(BTN_DOWN): self.menu_sub_idx = (self.menu_sub_idx + 1) % opt_count
+                elif nat.btnp(BTN_LEFT) or nat.btnp(BTN_RIGHT) or nat.btnp(BTN_OK):
+                    delta = -1 if nat.btnp(BTN_LEFT) else 1
+                    idx = self.menu_sub_idx
+                    if idx == 0: self.always_dash = not self.always_dash
+                    elif idx == 1:
+                        self.bgm_volume = max(0, min(100, self.bgm_volume + delta * 10))
+                        self._refresh_bgm_volume()
+                    elif idx == 2:
+                        self.se_volume = max(0, min(100, self.se_volume + delta * 10))
+                    elif idx == 3:
+                        spds = [20, 40, 60]
+                        cur = spds.index(self.battle_log_speed) if self.battle_log_speed in spds else 1
+                        self.battle_log_speed = spds[(cur + delta) % 3]
+                    elif idx == 4: self.command_remember = not self.command_remember
+                    elif idx == 5: self.crt_enabled = not self.crt_enabled
+                    self._save_config()
+                return
             if self.menu_sub == "Equip":
                 if not self.party:
                     self.menu_sub = None
@@ -2047,6 +2121,9 @@ class ChaosWarriorGame:
                 self._draw_saveload()
             elif self.scene == "shop":
                 self._draw_shop()
+        if self.crt_enabled:
+            for sy in range(0, CW_H, 4):
+                nat.fill_rect(0, sy, CW_W, 1, 0, 0, 0, 48)
         if self.flash_timer > 0:
             r, g, b, a = self.flash_rgba
             nat.fill_rect(0, 0, CW_W, CW_H, r, g, b, int(a * self.flash_timer / 15.0))
@@ -2132,7 +2209,7 @@ class ChaosWarriorGame:
                 dy = int(pic["y"] - (dh // 2 if pic["origin"] == 1 else 0))
                 nat.blit_scaled(surf, dx, dy, dw, dh, 0, 0, surf.width, surf.height, int(pic["opacity"]), 0xFFFFFF)
 
-        if self.map_id == 39 and not self.player_transparent and self.party:
+        if self.map_id in (39, 41) and not self.player_transparent and self.party:
             ac = self.actors[self.party[0]]
             px = int(self.player.rx * TILE) - cam_x
             py = int(self.player.ry * TILE) - cam_y
@@ -2172,15 +2249,31 @@ class ChaosWarriorGame:
                 self.assets.draw_text(str(d), nx + 28 + i * 44, ny + 30, col, scale=1.5)
 
     def _draw_menu(self):
-        nat.draw_window(self.assets.win_img, 16, 16, 220, 290, 235)
-        opts = ["Items", "Skills", "Equip", "Status", "Save", "Load", "Quit"]
+        nat.draw_window(self.assets.win_img, 16, 16, 220, 326, 235)
+        opts = ["Items", "Skills", "Equip", "Status", "Options", "Save", "Load", "Quit"]
         for i, o in enumerate(opts):
             col = 0xFFFF40 if i == self.menu_idx else (0x808080 if (o == "Save" and not self.save_enabled) else 0xFFFFFF)
-            self.assets.draw_text(("> " if i == self.menu_idx else "  ") + o, 32, 30 + i * 36, col)
-        nat.draw_window(self.assets.win_img, 16, 316, 220, 64, 235)
-        self.assets.draw_text(f"Gold: {self.gold}G", 32, 338, 0xFFFFA0)
+            self.assets.draw_text(("> " if i == self.menu_idx else "  ") + o, 32, 28 + i * 36, col)
+        nat.draw_window(self.assets.win_img, 16, 352, 220, 64, 235)
+        self.assets.draw_text(f"Gold: {self.gold}G", 32, 374, 0xFFFFA0)
 
         nat.draw_window(self.assets.win_img, 248, 16, CW_W - 264, CW_H - 32, 235)
+        if self.menu_sub == "Options":
+            self.assets.draw_text("OPTIONS (Left/Right or A)", 270, 34, 0xFFFFA0)
+            spd_lbl = {20: "Fast", 40: "Normal", 60: "Slow"}.get(self.battle_log_speed, "Normal")
+            rows = [
+                ("Always Dash", "ON" if self.always_dash else "OFF"),
+                ("BGM Volume", f"{self.bgm_volume}%"),
+                ("SE Volume", f"{self.se_volume}%"),
+                ("Battle Speed", spd_lbl),
+                ("Cmd Remember", "ON" if self.command_remember else "OFF"),
+                ("CRT Scanlines", "ON" if self.crt_enabled else "OFF"),
+            ]
+            for i, (k, v) in enumerate(rows):
+                col = 0xFFFF40 if i == self.menu_sub_idx else 0xFFFFFF
+                self.assets.draw_text(f"{'> ' if i == self.menu_sub_idx else '  '}{k}:", 270, 92 + i * 48, col)
+                self.assets.draw_text(v, 580, 92 + i * 48, 0x99CCFF if i != self.menu_sub_idx else 0xFFFF40)
+            return
         if self.menu_sub == "Items":
             self.assets.draw_text("ITEMS", 270, 32, 0xFFFFA0)
             items = [(iid, cnt) for iid, cnt in self.inventory["item"].items() if cnt > 0]
