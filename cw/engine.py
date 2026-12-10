@@ -1430,9 +1430,9 @@ class ChaosWarriorGame:
         cam_y = max(0, min(cam_y, max(0, mh * TILE - CW_H)))
         af = (self.anim_tick // 24) & 3
 
-        # Lower tile layers
-        nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, 0, self.tileset_surfs, af)
-        nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, 1, self.tileset_surfs, af)
+        # Lower tile pass (all 4 layers where star flag 0x10 is NOT set)
+        for layer in (0, 1, 2, 3):
+            nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, layer, self.tileset_surfs, af, self.tileset_flags, 0)
 
         # Draw events + player sorted by Y
         drawables = []
@@ -1453,9 +1453,9 @@ class ChaosWarriorGame:
                 if obj.character_name:
                     self._draw_char_sprite(obj.character_name, obj.character_index, obj.direction, obj.pattern, px, py)
 
-        # Upper tile layers
-        nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, 2, self.tileset_surfs, af)
-        nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, 3, self.tileset_surfs, af)
+        # Upper tile pass (only star tiles where flag & 0x10 != 0)
+        for layer in (0, 1, 2, 3):
+            nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, layer, self.tileset_surfs, af, self.tileset_flags, 1)
 
         # Pictures
         for pid in sorted(self.pictures.keys()):

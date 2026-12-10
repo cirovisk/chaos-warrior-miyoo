@@ -696,9 +696,9 @@ static PyObject *py_blit_scaled(PyObject *self, PyObject *args) {
 }
 
 static PyObject *py_draw_tilemap_layer(PyObject *self, PyObject *args) {
-    PyObject *data_seq, *sets_seq;
-    int map_w, map_h, cam_x, cam_y, layer, anim_frame;
-    if (!PyArg_ParseTuple(args, "OiiiiiOi", &data_seq, &map_w, &map_h, &cam_x, &cam_y, &layer, &sets_seq, &anim_frame))
+    PyObject *data_seq, *sets_seq, *flags_seq = Py_None;
+    int map_w, map_h, cam_x, cam_y, layer, anim_frame, upper_pass = -1;
+    if (!PyArg_ParseTuple(args, "OiiiiiOi|Oi", &data_seq, &map_w, &map_h, &cam_x, &cam_y, &layer, &sets_seq, &anim_frame, &flags_seq, &upper_pass))
         return NULL;
     CwSurface *sets[9] = {0};
     Py_ssize_t ns = PySequence_Size(sets_seq);
@@ -708,6 +708,7 @@ static PyObject *py_draw_tilemap_layer(PyObject *self, PyObject *args) {
             sets[i] = (CwSurface *)item;
         Py_DECREF(item);
     }
+    Py_ssize_t nflags = (flags_seq != Py_None && PyList_Check(flags_seq)) ? PyList_GET_SIZE(flags_seq) : 0;
     int tx0 = cam_x / 48 - 1;
     int ty0 = cam_y / 48 - 1;
     int tx1 = (cam_x + CW_W) / 48 + 1;
@@ -725,6 +726,11 @@ static PyObject *py_draw_tilemap_layer(PyObject *self, PyObject *args) {
             PyObject *v = PyList_GET_ITEM(data_seq, row_off + tx);
             int tid = (int)PyLong_AsLong(v);
             if (tid > 0) {
+                if (upper_pass >= 0 && tid < nflags) {
+                    int fl = (int)PyLong_AsLong(PyList_GET_ITEM(flags_seq, tid));
+                    int is_star = (fl & 0x10) != 0;
+                    if (is_star != upper_pass) continue;
+                }
                 draw_single_tile(tid, tx * 48 - cam_x, dy, sets, anim_frame);
             }
         }
