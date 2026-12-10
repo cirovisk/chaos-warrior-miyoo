@@ -339,6 +339,9 @@ typedef struct {
     int loop;
     float vol;
     stb_vorbis *vorbis;
+    int vorbis_sr;
+    double resamp_frac;
+    int16_t prev_l, prev_r;
     int16_t *wav_pcm;
     int wav_frames;
     int wav_pos;
@@ -355,6 +358,9 @@ static void close_slot(SoundSlot *s) {
     if (s->vorbis) { stb_vorbis_close(s->vorbis); s->vorbis = NULL; }
     if (s->wav_pcm) { free(s->wav_pcm); s->wav_pcm = NULL; }
     s->active = 0;
+    s->vorbis_sr = AUDIO_SR;
+    s->resamp_frac = 0.0;
+    s->prev_l = 0; s->prev_r = 0;
     s->wav_frames = 0;
     s->wav_pos = 0;
 }
@@ -403,28 +409,66 @@ static int load_wav_file(const char *path, int16_t **out_pcm, int *out_frames) {
 static void mix_slot(SoundSlot *s, float *ml, float *mr, int n) {
     if (!s->active) return;
     if (s->vorbis) {
-        int16_t buf[4096];
-        int filled = 0;
-        while (filled < n) {
-            int got = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, buf, (n - filled) * 2);
-            if (got > 0) {
-                for (int i = 0; i < got; i++) {
-                    ml[filled + i] += (buf[i * 2] / 32768.0f) * s->vol;
-                    mr[filled + i] += (buf[i * 2 + 1] / 32768.0f) * s->vol;
+        if (s->vorbis_sr <= 0 || s->vorbis_sr == AUDIO_SR) {
+            int16_t buf[4096];
+            int filled = 0;
+            while (filled < n) {
+                int got = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, buf, (n - filled) * 2);
+                if (got > 0) {
+                    for (int i = 0; i < got; i++) {
+                        ml[filled + i] += (buf[i * 2] / 32768.0f) * s->vol;
+                        mr[filled + i] += (buf[i * 2 + 1] / 32768.0f) * s->vol;
+                    }
+                    filled += got;
+                } else if (s->loop) {
+                    stb_vorbis_seek_start(s->vorbis);
+                    int r = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, buf, (n - filled) * 2);
+                    if (r <= 0) { close_slot(s); break; }
+                    for (int i = 0; i < r; i++) {
+                        ml[filled + i] += (buf[i * 2] / 32768.0f) * s->vol;
+                        mr[filled + i] += (buf[i * 2 + 1] / 32768.0f) * s->vol;
+                    }
+                    filled += r;
+                } else {
+                    close_slot(s);
+                    break;
                 }
-                filled += got;
-            } else if (s->loop) {
-                stb_vorbis_seek_start(s->vorbis);
-                int r = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, buf, (n - filled) * 2);
-                if (r <= 0) { close_slot(s); break; }
-                for (int i = 0; i < r; i++) {
-                    ml[filled + i] += (buf[i * 2] / 32768.0f) * s->vol;
-                    mr[filled + i] += (buf[i * 2 + 1] / 32768.0f) * s->vol;
+            }
+        } else {
+            /* Resample non-44.1kHz OGG (e.g. 48kHz) cleanly to 44.1kHz */
+            double step = (double)s->vorbis_sr / (double)AUDIO_SR;
+            int need_in = (int)ceil(n * step) + 4;
+            if (need_in > 3072) need_in = 3072;
+            int16_t in_buf[3072 * 2];
+            int got_total = 0;
+            while (got_total < need_in) {
+                int got = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, in_buf + got_total * 2, (need_in - got_total) * 2);
+                if (got > 0) {
+                    got_total += got;
+                } else if (s->loop) {
+                    stb_vorbis_seek_start(s->vorbis);
+                    int r = stb_vorbis_get_samples_short_interleaved(s->vorbis, 2, in_buf + got_total * 2, (need_in - got_total) * 2);
+                    if (r <= 0) { close_slot(s); break; }
+                    got_total += r;
+                } else {
+                    break;
                 }
-                filled += r;
-            } else {
-                close_slot(s);
-                break;
+            }
+            if (got_total == 0) { close_slot(s); return; }
+            double pos = 0.0;
+            for (int i = 0; i < n; i++) {
+                int idx = (int)pos;
+                if (idx >= got_total) {
+                    if (!s->loop) close_slot(s);
+                    break;
+                }
+                int idx2 = (idx + 1 < got_total) ? idx + 1 : idx;
+                float frac = (float)(pos - idx);
+                float sl = in_buf[idx * 2] * (1.0f - frac) + in_buf[idx2 * 2] * frac;
+                float sr = in_buf[idx * 2 + 1] * (1.0f - frac) + in_buf[idx2 * 2 + 1] * frac;
+                ml[i] += (sl / 32768.0f) * s->vol;
+                mr[i] += (sr / 32768.0f) * s->vol;
+                pos += step;
             }
         }
     } else if (s->wav_pcm) {
@@ -738,6 +782,23 @@ static PyObject *py_draw_tilemap_layer(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_draw_tile(PyObject *self, PyObject *args) {
+    int tile_id, dx, dy, anim_frame;
+    PyObject *sets_seq;
+    if (!PyArg_ParseTuple(args, "iiiOi", &tile_id, &dx, &dy, &sets_seq, &anim_frame))
+        return NULL;
+    CwSurface *sets[9] = {0};
+    Py_ssize_t ns = PySequence_Size(sets_seq);
+    for (Py_ssize_t i = 0; i < ns && i < 9; i++) {
+        PyObject *item = PySequence_GetItem(sets_seq, i);
+        if (item != Py_None && PyObject_TypeCheck(item, &CwSurfaceType))
+            sets[i] = (CwSurface *)item;
+        Py_DECREF(item);
+    }
+    draw_single_tile(tile_id, dx, dy, sets, anim_frame);
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_draw_window(PyObject *self, PyObject *args) {
     PyObject *win_obj;
     int x, y, w, h, opacity = 220;
@@ -776,6 +837,8 @@ static PyObject *py_play_bgm(PyObject *self, PyObject *args) {
     int err = 0;
     g_bgm.vorbis = stb_vorbis_open_filename(path, &err, NULL);
     if (g_bgm.vorbis) {
+        stb_vorbis_info info = stb_vorbis_get_info(g_bgm.vorbis);
+        g_bgm.vorbis_sr = info.sample_rate;
         g_bgm.active = 1;
         g_bgm.loop = loop;
         g_bgm.vol = (float)vol;
@@ -787,6 +850,25 @@ static PyObject *py_play_bgm(PyObject *self, PyObject *args) {
 static PyObject *py_stop_bgm(PyObject *self, PyObject *Py_UNUSED(i)) {
     pthread_mutex_lock(&g_audio_mtx);
     close_slot(&g_bgm);
+    pthread_mutex_unlock(&g_audio_mtx);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_play_me(PyObject *self, PyObject *args) {
+    const char *path;
+    double vol = 0.8;
+    if (!PyArg_ParseTuple(args, "s|d", &path, &vol)) return NULL;
+    pthread_mutex_lock(&g_audio_mtx);
+    close_slot(&g_me);
+    int err = 0;
+    g_me.vorbis = stb_vorbis_open_filename(path, &err, NULL);
+    if (g_me.vorbis) {
+        stb_vorbis_info info = stb_vorbis_get_info(g_me.vorbis);
+        g_me.vorbis_sr = info.sample_rate;
+        g_me.active = 1;
+        g_me.loop = 0;
+        g_me.vol = (float)vol;
+    }
     pthread_mutex_unlock(&g_audio_mtx);
     Py_RETURN_NONE;
 }
@@ -812,6 +894,8 @@ static PyObject *py_play_se(PyObject *self, PyObject *args) {
         int err = 0;
         g_se[slot].vorbis = stb_vorbis_open_filename(path, &err, NULL);
         if (g_se[slot].vorbis) {
+            stb_vorbis_info info = stb_vorbis_get_info(g_se[slot].vorbis);
+            g_se[slot].vorbis_sr = info.sample_rate;
             g_se[slot].active = 1;
             g_se[slot].loop = 0;
             g_se[slot].vol = (float)vol;
@@ -898,9 +982,11 @@ static PyMethodDef cw_methods[] = {
     {"blit", py_blit, METH_VARARGS, NULL},
     {"blit_scaled", py_blit_scaled, METH_VARARGS, NULL},
     {"draw_tilemap_layer", py_draw_tilemap_layer, METH_VARARGS, NULL},
+    {"draw_tile", py_draw_tile, METH_VARARGS, NULL},
     {"draw_window", py_draw_window, METH_VARARGS, NULL},
     {"play_bgm", py_play_bgm, METH_VARARGS, NULL},
     {"stop_bgm", py_stop_bgm, METH_NOARGS, NULL},
+    {"play_me", py_play_me, METH_VARARGS, NULL},
     {"play_se", py_play_se, METH_VARARGS, NULL},
     {"btn", py_btn, METH_VARARGS, NULL},
     {"btnp", py_btnp, METH_VARARGS, NULL},

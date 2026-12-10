@@ -13,7 +13,6 @@ CW_W = 816
 CW_H = 624
 TILE = 48
 
-# Button indices matching cw_native.c
 BTN_UP = 0
 BTN_DOWN = 1
 BTN_LEFT = 2
@@ -31,12 +30,10 @@ BTN_NAME_TO_IDX = {
     "pageup": BTN_PAGEUP, "pagedown": BTN_PAGEDOWN,
 }
 
-# RPG Maker direction codes: 2=down, 4=left, 6=right, 8=up
 DIR_DX = {2: 0, 4: -1, 6: 1, 8: 0}
 DIR_DY = {2: 1, 4: 0, 6: 0, 8: -1}
 DIR_ROW = {2: 0, 4: 1, 6: 2, 8: 3}
 
-# RPG Maker text color palette (\C[n])
 TEXT_COLORS = [
     0xFFFFFF, 0x20A0D6, 0xFF784C, 0x66CC40, 0x99CCFF, 0xCCC0FF, 0xFFFFA0, 0x808080,
     0xC0C0C0, 0x2080CC, 0xFF3810, 0x00A010, 0x3E9ADE, 0xA098FF, 0xFFCC20, 0x000000,
@@ -73,7 +70,6 @@ class AssetManager:
         base = os.path.join(self.app_dir, "img", folder, name)
         path = base if os.path.isfile(base) else base + ".png"
         if not os.path.isfile(path):
-            # Case-insensitive fallback (Linux vs Windows filenames!)
             fdir = os.path.join(self.app_dir, "img", folder)
             if os.path.isdir(fdir):
                 target = (name + ".png").lower()
@@ -82,7 +78,6 @@ class AssetManager:
                         path = os.path.join(fdir, fn)
                         break
         surf = nat.load_png(path) if os.path.isfile(path) else None
-        # Cap cache size for 128 MB Miyoo Mini RAM
         if len(self.surfaces) > 120:
             self.surfaces.clear()
         self.surfaces[key] = surf
@@ -152,7 +147,6 @@ class AssetManager:
                 if max_w > 0 and cx + dw > x + max_w:
                     cx = int(x)
                     cy += int(24 * scale)
-                # Drop shadow for crisp readability
                 nat.blit_scaled(self.font_img, cx + 2, cy + 2, dw, dh, g["sx"], g["sy"], sw, sh, 180, 0x000000)
                 nat.blit_scaled(self.font_img, cx, cy, dw, dh, g["sx"], g["sy"], sw, sh, 255, cur_col)
                 cx += dw + int(2 * scale)
@@ -161,16 +155,29 @@ class AssetManager:
             i += 1
         return cx - int(x)
 
-    def measure_text(self, text, scale=1.0):
-        w = 0
-        s = re.sub(r"\\[A-Za-z](\[\d+\])?", "", str(text))
-        for ch in s:
-            if ch == " ":
-                w += int(10 * scale)
-            else:
-                g = self.font_map.get(ch) or self.font_map.get(ch.upper())
-                w += (int(g["sw"] * scale) + int(2 * scale)) if g else int(10 * scale)
-        return w
+
+class FormulaProxy:
+    """Exposes RPG Maker MZ battler stats (a.atk, a.def, a.mat, etc.) to damage formulas."""
+    def __init__(self, stats):
+        self.__dict__.update(stats)
+
+
+def eval_damage_formula(formula, attacker, defender, variables):
+    if not formula:
+        return 0
+    # Replace JS `.def` (Python keyword!) with `._def` and Math.* helpers
+    expr = re.sub(r"\.def\b", "._def", formula)
+    expr = expr.replace("Math.max", "max").replace("Math.min", "min").replace("Math.floor", "int")
+    expr = expr.replace("Math.ceil", "math.ceil").replace("Math.abs", "abs").replace("Math.random()", "random.random()")
+    expr = expr.replace("&&", " and ").replace("||", " or ")
+    # Convert simple JS ternary `cond ? x : y` if present
+    v_proxy = type("V", (), {"__getitem__": lambda self, k: variables.get(k, 0)})()
+    env = {"__builtins__": {}, "a": attacker, "b": defender, "v": v_proxy, "max": max, "min": min, "int": int, "abs": abs, "math": math, "random": random}
+    try:
+        val = float(eval(expr, env, {}))
+        return int(round(val))
+    except Exception:
+        return max(1, int(attacker.atk * 4 - defender._def * 2))
 
 
 class ActorState:
@@ -187,6 +194,8 @@ class ActorState:
         self.face_name = ad["faceName"]
         self.face_index = ad["faceIndex"]
         self.equips = list(ad["equips"])
+        while len(self.equips) < 5:
+            self.equips.append(0)
         self.skills = set()
         self.states = set()
         self._init_skills()
@@ -229,6 +238,16 @@ class ActorState:
     @property
     def luk(self): return self.param(7)
 
+    def as_proxy(self):
+        return FormulaProxy({
+            "hp": self.hp, "mp": self.mp, "tp": self.tp, "mhp": self.mhp, "mmp": self.mmp,
+            "atk": self.atk, "_def": self.def_, "mat": self.mat, "mdf": self.mdf,
+            "agi": self.agi, "luk": self.luk, "level": self.level,
+        })
+
+    def has_armor(self, armor_id):
+        return armor_id in self.equips[1:]
+
     def next_level_exp(self):
         return self.db.exp_for_level(self.id, self.level + 1)
 
@@ -243,6 +262,22 @@ class ActorState:
             leveled = True
         return leveled
 
+    def change_level(self, delta):
+        self.level = max(1, min(99, self.level + delta))
+        self._init_skills()
+        self.hp = min(self.hp, self.mhp)
+        self.mp = min(self.mp, self.mmp)
+
+    def add_state(self, sid):
+        self.states.add(sid)
+        if sid == 1:
+            self.hp = 0
+
+    def remove_state(self, sid):
+        self.states.discard(sid)
+        if sid == 1 and self.hp <= 0:
+            self.hp = 1
+
     def recover_all(self):
         self.hp = self.mhp
         self.mp = self.mmp
@@ -252,7 +287,9 @@ class ActorState:
         return {
             "id": self.id, "name": self.name, "class_id": self.class_id,
             "level": self.level, "exp": self.exp, "hp": self.hp, "mp": self.mp,
-            "equips": self.equips, "skills": sorted(self.skills),
+            "equips": self.equips, "skills": sorted(self.skills), "states": sorted(self.states),
+            "character_name": self.character_name, "character_index": self.character_index,
+            "face_name": self.face_name, "face_index": self.face_index,
         }
 
     def from_dict(self, d):
@@ -261,7 +298,14 @@ class ActorState:
         self.level = d.get("level", self.level)
         self.exp = d.get("exp", self.exp)
         self.equips = d.get("equips", self.equips)
+        while len(self.equips) < 5:
+            self.equips.append(0)
         self.skills = set(d.get("skills", list(self.skills)))
+        self.states = set(d.get("states", []))
+        self.character_name = d.get("character_name", self.character_name)
+        self.character_index = d.get("character_index", self.character_index)
+        self.face_name = d.get("face_name", self.face_name)
+        self.face_index = d.get("face_index", self.face_index)
         self.hp = min(self.mhp, d.get("hp", self.mhp))
         self.mp = min(self.mmp, d.get("mp", self.mmp))
 
@@ -321,6 +365,7 @@ class MapEventState:
         self.page = None
         self.page_idx = -1
         self.direction = 2
+        self.direction_fix = False
         self.pattern = 1
         self.step_count = 0
         self.erased = False
@@ -332,7 +377,8 @@ class MapEventState:
         self.transparent = False
         self.move_speed = 3
         self.move_type = 0
-        self.move_timer = 0
+        self.move_freq = 3
+        self.move_timer = random.randint(20, 90)
         self.parallel_interp = None
 
     def refresh_page(self, game):
@@ -356,11 +402,13 @@ class MapEventState:
                 self.character_index = img.get("characterIndex", 0)
                 self.tile_id = img.get("tileId", 0)
                 self.direction = img.get("direction", 2) or 2
+                self.direction_fix = found.get("directionFix", False)
                 self.pattern = img.get("pattern", 1)
                 self.priority = found.get("priorityType", 1)
                 self.through = found.get("through", False)
                 self.move_speed = found.get("moveSpeed", 3)
                 self.move_type = found.get("moveType", 0)
+                self.move_freq = found.get("moveFrequency", 3)
                 if found["trigger"] == 4:
                     self.parallel_interp = EventInterpreter(game, found["list"], self.id, parallel=True)
 
@@ -374,9 +422,8 @@ class EventInterpreter:
         self.wait_frames = 0
         self.waiting_message = False
         self.waiting_choice = False
-        self.choice_result = -1
+        self.waiting_number = False
         self.waiting_battle = False
-        self.battle_result = 0
         self.done = False
 
     def update(self):
@@ -393,9 +440,15 @@ class EventInterpreter:
                 self._jump_choice_branch(self.game.last_choice)
             else:
                 return
+        if self.waiting_number:
+            if not self.game.num_input_active:
+                self.waiting_number = False
+            else:
+                return
         if self.waiting_battle:
             if self.game.scene != "battle":
                 self.waiting_battle = False
+                self._jump_battle_branch(self.game.last_battle_result)
             else:
                 return
         if self.wait_frames > 0:
@@ -414,10 +467,7 @@ class EventInterpreter:
                 continue
             cmd = cmds[idx]
             self.stack[-1] = (cmds, idx + 1)
-            code = cmd["code"]
-            params = cmd["parameters"]
-            indent = cmd["indent"]
-            if self._exec(code, params, indent):
+            if self._exec(cmd["code"], cmd["parameters"], cmd["indent"]):
                 return
 
     def _skip_to_same_indent(self, target_codes, indent):
@@ -448,11 +498,41 @@ class EventInterpreter:
                     return
             idx += 1
 
+    def _jump_battle_branch(self, result):
+        """result: 0=win(601), 1=escape(602), 2=lose(603), end=604."""
+        cmds, idx = self.stack[-1]
+        if idx <= 0:
+            return
+        base_indent = cmds[idx - 1]["indent"]
+        # Only jump if the next command at same indent is actually 601/602/603
+        if idx >= len(cmds) or cmds[idx]["indent"] != base_indent or cmds[idx]["code"] not in (601, 602, 603):
+            return
+        target_code = {0: 601, 1: 602, 2: 603}.get(result, 601)
+        while idx < len(cmds):
+            c = cmds[idx]
+            if c["indent"] == base_indent:
+                if c["code"] == target_code:
+                    self.stack[-1] = (cmds, idx + 1)
+                    return
+                if c["code"] == 604:
+                    self.stack[-1] = (cmds, idx + 1)
+                    return
+            idx += 1
+
+    def _iterate_actors(self, fixed, param):
+        g = self.game
+        aid = param if fixed == 0 else g.variables.get(param, 0)
+        if aid == 0:
+            return [g.actors[a] for a in g.party if a in g.actors]
+        if aid in g.actors:
+            return [g.actors[aid]]
+        return []
+
     def _exec(self, code, p, indent):
         g = self.game
-        if code == 0:
+        if code in (0, 108, 408, 655, 657):
             return False
-        elif code == 101:  # Show Text
+        elif code == 101:
             face_name = p[0] if len(p) > 0 else ""
             face_idx = p[1] if len(p) > 1 else 0
             bg = p[2] if len(p) > 2 else 0
@@ -467,31 +547,39 @@ class EventInterpreter:
             g.open_message(lines, speaker=g.format_text(speaker), face_name=face_name, face_idx=face_idx, pos=pos, bg=bg)
             self.waiting_message = True
             return True
-        elif code == 102:  # Show Choices
+        elif code == 102:
             choices = [g.format_text(c) for c in p[0]]
             cancel_type = p[1] if len(p) > 1 else -1
             default_type = p[2] if len(p) > 2 else 0
             g.open_choices(choices, cancel_type, default_type)
             self.waiting_choice = True
             return True
+        elif code == 103:  # Input Number
+            g.open_number_input(p[0], p[1])
+            self.waiting_number = True
+            return True
         elif code in (402, 403):
             self._skip_to_same_indent({404}, indent)
             return False
         elif code == 404:
             return False
-        elif code == 111:  # Conditional Branch
-            cond = g.eval_condition(p, self.event_id)
-            if not cond:
+        elif code in (601, 602, 603):
+            self._skip_to_same_indent({604}, indent)
+            return False
+        elif code == 604:
+            return False
+        elif code == 111:
+            if not g.eval_condition(p, self.event_id):
                 self._skip_to_same_indent({411, 412}, indent)
             return False
-        elif code == 411:  # Else
+        elif code == 411:
             self._skip_to_same_indent({412}, indent)
             return False
-        elif code == 412:  # End If
+        elif code == 412:
             return False
-        elif code == 112:  # Loop
+        elif code == 112:
             return False
-        elif code == 413:  # Repeat Above
+        elif code == 413:
             cmds, idx = self.stack[-1]
             j = idx - 2
             while j >= 0:
@@ -500,21 +588,21 @@ class EventInterpreter:
                     break
                 j -= 1
             return True
-        elif code == 113:  # Break Loop
+        elif code == 113:
             self._skip_to_same_indent({413}, indent - 1)
             return False
-        elif code == 115:  # Exit Event Processing
+        elif code == 115:
             self.stack.clear()
             self.done = True
             return True
-        elif code == 117:  # Common Event
+        elif code == 117:
             cid = p[0]
             if 0 < cid < len(g.db.common_events) and g.db.common_events[cid]:
                 self.stack.append((g.db.common_events[cid]["list"], 0))
             return False
-        elif code == 118:  # Label
+        elif code == 118:
             return False
-        elif code == 119:  # Jump to Label
+        elif code == 119:
             target = p[0]
             cmds, _ = self.stack[-1]
             for j, c in enumerate(cmds):
@@ -522,13 +610,13 @@ class EventInterpreter:
                     self.stack[-1] = (cmds, j + 1)
                     break
             return False
-        elif code == 121:  # Control Switches
+        elif code == 121:
             val = (p[2] == 0)
             for sid in range(p[0], p[1] + 1):
                 g.switches[sid] = val
             g.refresh_events()
             return False
-        elif code == 122:  # Control Variables
+        elif code == 122:
             op, operand_type = p[2], p[3]
             val = g.eval_var_operand(operand_type, p[4:], self.event_id)
             for vid in range(p[0], p[1] + 1):
@@ -536,34 +624,34 @@ class EventInterpreter:
                 if op == 0: cur = val
                 elif op == 1: cur += val
                 elif op == 2: cur -= val
-                elif op == 3: cur *= val
+                elif op == 3: cur = int(cur * val)
                 elif op == 4: cur = int(cur / val) if val else 0
-                elif op == 5: cur = cur % val if val else 0
-                g.variables[vid] = cur
+                elif op == 5: cur = int(cur % val) if val else 0
+                g.variables[vid] = int(cur)
             g.refresh_events()
             return False
-        elif code == 123:  # Control Self Switch
+        elif code == 123:
             if self.event_id > 0:
                 g.self_switches[(g.map_id, self.event_id, p[0])] = (p[1] == 0)
                 g.refresh_events()
             return False
-        elif code == 125:  # Change Gold
+        elif code == 125:
             amt = p[2] if p[1] == 0 else g.variables.get(p[2], 0)
             g.gold = max(0, g.gold + (amt if p[0] == 0 else -amt))
             return False
-        elif code == 126:  # Change Items
+        elif code == 126:
             amt = p[3] if p[2] == 0 else g.variables.get(p[3], 0)
             g.gain_item("item", p[0], amt if p[1] == 0 else -amt)
             return False
-        elif code == 127:  # Change Weapons
+        elif code == 127:
             amt = p[3] if p[2] == 0 else g.variables.get(p[3], 0)
             g.gain_item("weapon", p[0], amt if p[1] == 0 else -amt)
             return False
-        elif code == 128:  # Change Armors
+        elif code == 128:
             amt = p[3] if p[2] == 0 else g.variables.get(p[3], 0)
             g.gain_item("armor", p[0], amt if p[1] == 0 else -amt)
             return False
-        elif code == 129:  # Change Party Member
+        elif code == 129:
             aid, op, init = p[0], p[1], p[2]
             if op == 0:
                 if init or aid not in g.actors:
@@ -574,6 +662,15 @@ class EventInterpreter:
                 if aid in g.party:
                     g.party.remove(aid)
             return False
+        elif code == 132:  # Change Battle BGM
+            g.battle_bgm = p[0]
+            return False
+        elif code == 133:  # Change Victory ME
+            g.victory_me = p[0]
+            return False
+        elif code == 134:  # Change Save Access
+            g.save_enabled = (p[0] == 1)
+            return False
         elif code == 135:
             g.menu_enabled = (p[0] == 1)
             return False
@@ -583,7 +680,7 @@ class EventInterpreter:
         elif code == 137:
             g.save_enabled = (p[0] == 1)
             return False
-        elif code == 201:  # Transfer Player
+        elif code == 201:
             if p[0] == 0:
                 mid, tx, ty = p[1], p[2], p[3]
             else:
@@ -593,7 +690,19 @@ class EventInterpreter:
             d = p[4] if len(p) > 4 else 0
             g.transfer_player(mid, tx, ty, d)
             return True
-        elif code == 203:  # Set Event Location
+        elif code == 202:  # Set Vehicle Location
+            vid = p[0]  # 0=boat, 1=ship, 2=airship
+            if p[1] == 0:
+                mid, vx, vy = p[2], p[3], p[4]
+            else:
+                mid = g.variables.get(p[2], g.map_id)
+                vx = g.variables.get(p[3], 0)
+                vy = g.variables.get(p[4], 0)
+            g.vehicles[vid]["map_id"] = mid
+            g.vehicles[vid]["x"] = vx
+            g.vehicles[vid]["y"] = vy
+            return False
+        elif code == 203:
             ev = g.get_event(p[0], self.event_id)
             if ev:
                 if p[1] == 0:
@@ -603,7 +712,7 @@ class EventInterpreter:
                     ev.y = g.variables.get(p[3], ev.y)
                 ev.rx, ev.ry = float(ev.x), float(ev.y)
             return False
-        elif code == 205:  # Set Movement Route (execute immediately for vertical slice)
+        elif code == 205:
             char = g.get_character(p[0], self.event_id)
             route = p[1]
             if char and route:
@@ -613,10 +722,14 @@ class EventInterpreter:
                     elif c == 2: g.move_char(char, 4)
                     elif c == 3: g.move_char(char, 6)
                     elif c == 4: g.move_char(char, 8)
+                    elif c == 15: self.wait_frames += max(1, mc["parameters"][0] // 2)
                     elif c == 16: char.direction = 2
                     elif c == 17: char.direction = 4
                     elif c == 18: char.direction = 6
                     elif c == 19: char.direction = 8
+                    elif c == 29: char.move_speed = mc["parameters"][0]
+                    elif c == 35: char.direction_fix = True
+                    elif c == 36: char.direction_fix = False
                     elif c == 37: char.through = True
                     elif c == 38: char.through = False
                     elif c == 39: char.transparent = True
@@ -626,88 +739,176 @@ class EventInterpreter:
                         char.character_index = mc["parameters"][1]
                     elif c == 44:
                         g.play_se(mc["parameters"][0])
+                char.rx, char.ry = float(char.x), float(char.y)
             return False
-        elif code == 211:  # Change Transparency
+        elif code == 206:  # Get On/Off Vehicle
+            g.toggle_vehicle()
+            return False
+        elif code == 211:
             g.player_transparent = (p[0] == 0)
             return False
-        elif code == 214:  # Erase Event
+        elif code == 212:  # Show Animation
+            g.flash_rgba = (255, 255, 255, 110)
+            g.flash_timer = 10
+            return False
+        elif code == 214:
             if self.event_id in g.events:
                 g.events[self.event_id].erased = True
                 g.events[self.event_id].page = None
             return False
-        elif code == 221:  # Fadeout
+        elif code == 221:
             g.fade_alpha = 255
-            self.wait_frames = 12
+            self.wait_frames = 10
             return True
-        elif code == 222:  # Fadein
+        elif code == 222:
             g.fade_alpha = 0
-            self.wait_frames = 8
+            self.wait_frames = 6
             return True
-        elif code == 230:  # Wait
+        elif code == 224:  # Flash Screen
+            col = p[0] if p else [255, 255, 255, 170]
+            g.flash_rgba = (int(col[0]), int(col[1]), int(col[2]), int(col[3]))
+            g.flash_timer = max(6, int(p[1] // 2)) if len(p) > 1 else 15
+            return False
+        elif code == 230:
             self.wait_frames = max(1, int(p[0] // 2))
             return True
-        elif code == 231:  # Show Picture
+        elif code == 231:
             pid, name, origin, d_type, x, y, sx, sy, op = p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]
             if d_type != 0:
                 x = g.variables.get(x, 0)
                 y = g.variables.get(y, 0)
             g.pictures[pid] = {"name": name, "origin": origin, "x": x, "y": y, "sx": sx, "sy": sy, "opacity": op}
             return False
-        elif code == 232:  # Move Picture
+        elif code == 232:
             pid = p[0]
             if pid in g.pictures:
                 pic = g.pictures[pid]
                 x, y = (p[4], p[5]) if p[3] == 0 else (g.variables.get(p[4], 0), g.variables.get(p[5], 0))
                 pic["x"], pic["y"], pic["sx"], pic["sy"], pic["opacity"] = x, y, p[6], p[7], p[8]
             return False
-        elif code == 235:  # Erase Picture
+        elif code == 235:
             g.pictures.pop(p[0], None)
             return False
-        elif code == 241:  # Play BGM
+        elif code == 241:
             g.play_bgm(p[0])
             return False
-        elif code == 242:  # Fadeout BGM
+        elif code == 242:
             nat.stop_bgm()
             g.cur_bgm = ""
             return False
-        elif code == 249:  # Play ME
-            g.play_se(p[0], folder="me")
+        elif code == 243:  # Save BGM
+            g.saved_bgm = g.cur_bgm_obj
             return False
-        elif code == 250:  # Play SE
+        elif code == 244:  # Replay BGM
+            if g.saved_bgm:
+                g.play_bgm(g.saved_bgm)
+            return False
+        elif code == 249:
+            g.play_me(p[0])
+            return False
+        elif code == 250:
             g.play_se(p[0])
             return False
-        elif code == 301:  # Battle Processing
+        elif code == 283:  # Change Battle Back
+            g.battleback1 = p[0]
+            g.battleback2 = p[1] if len(p) > 1 else ""
+            return False
+        elif code == 285:  # Get Location Info
+            vid, info_type, d_type, px, py = p[0], p[1], p[2], p[3], p[4]
+            if d_type == 1:
+                tx, ty = g.variables.get(px, 0), g.variables.get(py, 0)
+            elif d_type == 2:
+                ch = g.get_character(px, self.event_id)
+                tx, ty = (ch.x, ch.y) if ch else (g.player.x, g.player.y)
+            else:
+                tx, ty = px, py
+            g.variables[vid] = g.get_location_info(info_type, tx, ty)
+            return False
+        elif code == 301:
             tid = p[1] if p[0] == 0 else g.variables.get(p[1], 1)
             can_escape = p[2] if len(p) > 2 else True
-            g.start_battle(tid, can_escape=can_escape)
+            can_lose = p[3] if len(p) > 3 else False
+            g.start_battle(tid, can_escape=can_escape, can_lose=can_lose)
             self.waiting_battle = True
             return True
-        elif code == 302:  # Shop Processing
+        elif code == 302:
             goods = [p[:4]]
             cmds, idx = self.stack[-1]
             while idx < len(cmds) and cmds[idx]["code"] == 605:
                 goods.append(cmds[idx]["parameters"][:4])
                 idx += 1
             self.stack[-1] = (cmds, idx)
-            g.open_shop(goods)
+            shop_key = f"{g.map_id}:{self.event_id}"
+            g.open_shop(goods, shop_key=shop_key)
             return True
-        elif code == 314:  # Recover All
-            for aid in g.party:
-                g.actors[aid].recover_all()
+        elif code == 311:  # Change HP
+            val = p[4] if p[3] == 0 else g.variables.get(p[4], 0)
+            delta = val if p[2] == 0 else -val
+            allow_death = p[5] if len(p) > 5 else False
+            for ac in self._iterate_actors(p[0], p[1]):
+                ac.hp = max(0 if allow_death else 1, min(ac.mhp, ac.hp + delta))
             return False
-        elif code == 352:  # Open Save Screen
+        elif code == 312:  # Change MP
+            val = p[4] if p[3] == 0 else g.variables.get(p[4], 0)
+            delta = val if p[2] == 0 else -val
+            for ac in self._iterate_actors(p[0], p[1]):
+                ac.mp = max(0, min(ac.mmp, ac.mp + delta))
+            return False
+        elif code == 313:  # Change State
+            for ac in self._iterate_actors(p[0], p[1]):
+                if p[2] == 0: ac.add_state(p[3])
+                else: ac.remove_state(p[3])
+            return False
+        elif code == 314:
+            for ac in self._iterate_actors(p[0], p[1]):
+                ac.recover_all()
+            return False
+        elif code == 316:  # Change Level
+            val = p[4] if p[3] == 0 else g.variables.get(p[4], 0)
+            delta = val if p[2] == 0 else -val
+            for ac in self._iterate_actors(p[0], p[1]):
+                ac.change_level(delta)
+            return False
+        elif code == 318:  # Change Skill
+            for ac in self._iterate_actors(p[0], p[1]):
+                if p[2] == 0: ac.skills.add(p[3])
+                else: ac.skills.discard(p[3])
+            return False
+        elif code == 322:  # Change Actor Images
+            aid = p[0]
+            if aid in g.actors:
+                ac = g.actors[aid]
+                ac.character_name = p[1]
+                ac.character_index = p[2]
+                ac.face_name = p[3]
+                ac.face_index = p[4]
+            return False
+        elif code == 323:  # Change Vehicle Image
+            vid = p[0]
+            if vid in g.vehicles:
+                g.vehicles[vid]["character_name"] = p[1]
+                g.vehicles[vid]["character_index"] = p[2]
+            return False
+        elif code == 333:  # Change Enemy State
+            if g.battle and 0 <= p[0] < len(g.battle["enemies"]):
+                e = g.battle["enemies"][p[0]]
+                if p[1] == 0: e["states"].add(p[2])
+                else: e["states"].discard(p[2])
+            return False
+        elif code == 352:
             g.open_save_menu(mode="save")
             return True
-        elif code == 353:  # Game Over
+        elif code == 353:
             g.transfer_player(g.db.system["startMapId"], g.db.system["startX"], g.db.system["startY"], 2)
             return True
-        elif code == 354:  # Return to Title
+        elif code == 354:
             g.transfer_player(g.db.system["startMapId"], g.db.system["startX"], g.db.system["startY"], 2)
             return True
-        elif code == 355:  # Script
+        elif code == 355:
             g.exec_script(p[0])
             return False
-        elif code == 357:  # Plugin Command
+        elif code == 357:
+            g.exec_plugin_cmd(p)
             return False
         return False
 
@@ -719,10 +920,12 @@ class SimpleChar:
         self.rx = float(x)
         self.ry = float(y)
         self.direction = 2
+        self.direction_fix = False
         self.pattern = 1
         self.step_count = 0
         self.through = False
         self.transparent = False
+        self.move_speed = 4
         self.character_name = ""
         self.character_index = 0
 
@@ -754,21 +957,48 @@ class ChaosWarriorGame:
         self.encounter_enabled = True
         self.steps = 0
         self.next_encounter = 20
+        self.crt_enabled = False
+        self.bgm_volume = 70
+        self.se_volume = 80
+        self.battle_log_speed = 40
+
+        # Vehicles (0=boat, 1=ship, 2=airship)
+        self.vehicles = {}
+        for vid, key in ((0, "boat"), (1, "ship"), (2, "airship")):
+            vd = self.db.system.get(key, {})
+            self.vehicles[vid] = {
+                "map_id": vd.get("startMapId", 0), "x": vd.get("startX", 0), "y": vd.get("startY", 0),
+                "character_name": vd.get("characterName", ""), "character_index": vd.get("characterIndex", 0),
+            }
+        self.current_vehicle = -1  # -1 = on foot
+
+        self.battle_bgm = self.db.system.get("battleBgm", {})
+        self.victory_me = self.db.system.get("victoryMe", {})
+        self.battleback1 = ""
+        self.battleback2 = ""
+        self.one_time_mode = False
+        self.one_time_bought = set()
 
         self.map_id = 0
         self.map_data = None
         self.tileset_surfs = [None] * 9
         self.tileset_flags = []
         self.events = {}
+        self.parallel_ce = {}
         self.pictures = {}
         self.fade_alpha = 0
+        self.flash_rgba = (255, 255, 255, 0)
+        self.flash_timer = 0
         self.cur_bgm = ""
+        self.cur_bgm_obj = None
+        self.saved_bgm = None
         self.anim_tick = 0
 
         self.main_interp = None
-        self.scene = "map"  # "map", "menu", "shop", "battle", "saveload"
+        self.scene = "map"
+        self.last_battle_result = 0
 
-        # Message / Choice UI
+        # Message / Choice / Number input UI
         self.msg_active = False
         self.msg_lines = []
         self.msg_speaker = ""
@@ -779,14 +1009,24 @@ class ChaosWarriorGame:
         self.choice_idx = 0
         self.choice_cancel = -1
         self.last_choice = 0
+        self.num_input_active = False
+        self.num_var_id = 0
+        self.num_digits = []
+        self.num_cursor = 0
 
-        # Menu / Save / Shop / Battle state
+        # Menus / Shop / Battle
         self.menu_idx = 0
         self.menu_sub = None
         self.menu_sub_idx = 0
+        self.menu_actor_idx = 0
+        self.equip_slot_idx = 0
+        self.equip_picking = False
+        self.equip_pick_idx = 0
         self.save_mode = "save"
         self.save_idx = 0
         self.shop_goods = []
+        self.shop_key = ""
+        self.shop_mode = "buy"
         self.shop_idx = 0
         self.battle = None
 
@@ -831,6 +1071,16 @@ class ChaosWarriorGame:
     def refresh_events(self):
         for ev in self.events.values():
             ev.refresh_page(self)
+        # Manage parallel Common Events (trigger == 2)
+        for ce in self.db.common_events:
+            if not ce or ce.get("trigger", 0) != 2:
+                continue
+            cid = ce["id"]
+            if self.switches.get(ce["switchId"], False):
+                if cid not in self.parallel_ce:
+                    self.parallel_ce[cid] = EventInterpreter(self, ce["list"], 0, parallel=True)
+            else:
+                self.parallel_ce.pop(cid, None)
 
     def check_page_conditions(self, event_id, c):
         if c.get("switch1Valid") and not self.switches.get(c["switch1Id"], False):
@@ -857,23 +1107,17 @@ class ChaosWarriorGame:
 
     def eval_condition(self, p, event_id):
         ctype = p[0]
-        if ctype == 0:  # Switch
+        if ctype == 0:
             return self.switches.get(p[1], False) == (p[2] == 0)
-        elif ctype == 1:  # Variable
+        elif ctype == 1:
             a = self.variables.get(p[1], 0)
             b = p[3] if p[2] == 0 else self.variables.get(p[3], 0)
             op = p[4]
-            if op == 0: return a == b
-            if op == 1: return a >= b
-            if op == 2: return a <= b
-            if op == 3: return a > b
-            if op == 4: return a < b
-            if op == 5: return a != b
-        elif ctype == 2:  # Self Switch
+            return [a == b, a >= b, a <= b, a > b, a < b, a != b][op]
+        elif ctype == 2:
             return self.self_switches.get((self.map_id, event_id, p[1]), False) == (p[2] == 0)
-        elif ctype == 4:  # Actor
-            aid = p[1]
-            sub = p[2]
+        elif ctype == 4:
+            aid, sub = p[1], p[2]
             if sub == 0: return aid in self.party
             if aid in self.actors:
                 ac = self.actors[aid]
@@ -881,29 +1125,41 @@ class ChaosWarriorGame:
                 if sub == 4: return p[3] in ac.equips
                 if sub == 5: return p[3] in ac.equips
                 if sub == 6: return p[3] in ac.states
-        elif ctype == 6:  # Character direction
+        elif ctype == 5:  # Enemy
+            if self.battle and 0 <= p[1] < len(self.battle["enemies"]):
+                e = self.battle["enemies"][p[1]]
+                if p[2] == 0: return e["alive"]
+                if p[2] == 1: return p[3] in e["states"]
+        elif ctype == 6:
             ch = self.get_character(p[1], event_id)
             return ch is not None and ch.direction == p[2]
-        elif ctype == 7:  # Gold
-            if p[2] == 0: return self.gold >= p[1]
-            if p[2] == 1: return self.gold <= p[1]
-            return self.gold < p[1]
+        elif ctype == 7:
+            return self.gold >= p[1] if p[2] == 0 else (self.gold <= p[1] if p[2] == 1 else self.gold < p[1])
         elif ctype == 8: return self.inventory["item"].get(p[1], 0) > 0
         elif ctype == 9: return self.inventory["weapon"].get(p[1], 0) > 0
         elif ctype == 10: return self.inventory["armor"].get(p[1], 0) > 0
-        elif ctype == 11:  # Button
+        elif ctype == 11:
             bidx = BTN_NAME_TO_IDX.get(p[1], -1)
             if bidx < 0: return False
             mode = p[2] if len(p) > 2 else 0
-            if mode == 1: return nat.btnp(bidx, 12, 4)
-            return nat.btn(bidx)
+            return nat.btnp(bidx, 12, 4) if mode == 1 else nat.btn(bidx)
+        elif ctype == 12:  # Script condition
+            sc = str(p[1])
+            if "isCRTEffectsEnabled" in sc:
+                return self.crt_enabled
+            m = re.search(r"hasArmor\(\$dataArmors\[(\d+)\]\)", sc)
+            if m:
+                aid_armor = int(m.group(1))
+                return any(self.actors[a].has_armor(aid_armor) for a in self.party if a in self.actors)
+        elif ctype == 13:  # Vehicle
+            return self.current_vehicle == p[1]
         return False
 
     def eval_var_operand(self, otype, args, event_id):
         if otype == 0: return args[0]
         if otype == 1: return self.variables.get(args[0], 0)
         if otype == 2: return random.randint(args[0], args[1])
-        if otype == 3:  # Game Data
+        if otype == 3:
             dtype, p1, p2 = args[0], args[1], args[2]
             if dtype == 0: return self.inventory["item"].get(p1, 0)
             if dtype == 1: return self.inventory["weapon"].get(p1, 0)
@@ -911,17 +1167,41 @@ class ChaosWarriorGame:
             if dtype == 3 and p1 in self.actors:
                 ac = self.actors[p1]
                 return [ac.level, ac.exp, ac.hp, ac.mp, ac.mhp, ac.mmp, ac.atk, ac.def_, ac.mat, ac.mdf, ac.agi, ac.luk][min(p2, 11)]
-            if dtype == 5:  # Character
+            if dtype == 5:
                 ch = self.get_character(p1, event_id)
                 if ch:
-                    if p2 == 0: return ch.x
-                    if p2 == 1: return ch.y
-                    if p2 == 2: return ch.direction
-            if dtype == 7:  # Other
+                    return [ch.x, ch.y, ch.direction][min(p2, 2)]
+            if dtype == 7:
                 if p1 == 0: return self.map_id
                 if p1 == 1: return len(self.party)
                 if p1 == 2: return self.gold
                 if p1 == 3: return self.steps
+        if otype == 4:  # Script operand
+            sc = str(args[0])
+            if "Math.random" in sc: return random.random()
+            if "bgmVolume" in sc: return self.bgm_volume
+            if "bgsVolume" in sc or "seVolume" in sc: return self.se_volume
+            if "battleLogSpeed" in sc: return self.battle_log_speed
+        return 0
+
+    def get_location_info(self, info_type, x, y):
+        mw, mh = self.map_data["width"], self.map_data["height"]
+        if x < 0 or y < 0 or x >= mw or y >= mh:
+            return 0
+        data = self.map_data["data"]
+        if info_type == 6:  # Region ID (layer 5)
+            idx = 5 * mw * mh + y * mw + x
+            return data[idx] if idx < len(data) else 0
+        if info_type == 0:  # Terrain Tag
+            for layer in (3, 2, 1, 0):
+                tid = data[layer * mw * mh + y * mw + x]
+                if tid > 0 and tid < len(self.tileset_flags):
+                    tag = self.tileset_flags[tid] >> 12
+                    if tag > 0:
+                        return tag
+            return 0
+        if 1 <= info_type <= 4:
+            return data[(info_type - 1) * mw * mh + y * mw + x]
         return 0
 
     def exec_script(self, s):
@@ -940,14 +1220,52 @@ class ChaosWarriorGame:
             m = re.search(r"setMoveSpeed\(([\d.]+)\)", s)
             if m:
                 self.player_move_speed = float(m.group(1))
+        elif "setCRTEffects(true)" in s:
+            self.crt_enabled = True
+        elif "setCRTEffects(false)" in s:
+            self.crt_enabled = False
+        elif "bgmVolume" in s and "value(" in s:
+            m = re.search(r"value\((\d+)\)", s)
+            if m: self.bgm_volume = self.variables.get(int(m.group(1)), 70)
+        elif ("bgsVolume" in s or "seVolume" in s) and "value(" in s:
+            m = re.search(r"value\((\d+)\)", s)
+            if m: self.se_volume = self.variables.get(int(m.group(1)), 80)
+
+    def exec_plugin_cmd(self, p):
+        if len(p) < 2:
+            return
+        cmd_name = p[1]
+        args = p[3] if len(p) > 3 and isinstance(p[3], dict) else {}
+        if cmd_name == "OneTimePurchaseMode":
+            self.one_time_mode = str(args.get("enable", "true")).lower() == "true"
+
+    def toggle_vehicle(self):
+        if self.current_vehicle >= 0:
+            # Disembark onto facing passable tile
+            fx = self.player.x + DIR_DX[self.player.direction]
+            fy = self.player.y + DIR_DY[self.player.direction]
+            if self.is_passable(fx, fy, 10 - self.player.direction):
+                self.vehicles[self.current_vehicle]["map_id"] = self.map_id
+                self.vehicles[self.current_vehicle]["x"] = self.player.x
+                self.vehicles[self.current_vehicle]["y"] = self.player.y
+                self.current_vehicle = -1
+                self.player.x, self.player.y = fx, fy
+                self.player.rx, self.player.ry = float(fx), float(fy)
+        else:
+            fx = self.player.x + DIR_DX[self.player.direction]
+            fy = self.player.y + DIR_DY[self.player.direction]
+            for vid, v in self.vehicles.items():
+                if v["map_id"] == self.map_id and ((v["x"] == self.player.x and v["y"] == self.player.y) or (v["x"] == fx and v["y"] == fy)):
+                    self.current_vehicle = vid
+                    self.player.x, self.player.y = v["x"], v["y"]
+                    self.player.rx, self.player.ry = float(v["x"]), float(v["y"])
+                    break
 
     def get_event(self, eid, cur_eid):
         return self.events.get(cur_eid if eid == 0 else eid)
 
     def get_character(self, cid, cur_eid):
-        if cid == -1:
-            return self.player
-        return self.get_event(cid, cur_eid)
+        return self.player if cid == -1 else self.get_event(cid, cur_eid)
 
     def gain_item(self, kind, item_id, amt):
         cur = self.inventory[kind].get(item_id, 0) + amt
@@ -966,9 +1284,19 @@ class ChaosWarriorGame:
             return
         p = self.assets.get_audio_path("bgm", name)
         if p:
-            vol = (bgm.get("volume", 60) / 100.0) if isinstance(bgm, dict) else 0.6
+            vol = ((bgm.get("volume", 60) / 100.0) if isinstance(bgm, dict) else 0.6) * (self.bgm_volume / 100.0)
             nat.play_bgm(p, vol, True)
             self.cur_bgm = name
+            self.cur_bgm_obj = bgm
+
+    def play_me(self, me):
+        name = me.get("name", "") if isinstance(me, dict) else str(me)
+        if not name:
+            return
+        p = self.assets.get_audio_path("me", name)
+        if p:
+            vol = ((me.get("volume", 80) / 100.0) if isinstance(me, dict) else 0.8) * (self.bgm_volume / 100.0)
+            nat.play_me(p, vol)
 
     def play_se(self, se, folder="se"):
         name = se.get("name", "") if isinstance(se, dict) else str(se)
@@ -976,7 +1304,7 @@ class ChaosWarriorGame:
             return
         p = self.assets.get_audio_path(folder, name)
         if p:
-            vol = (se.get("volume", 80) / 100.0) if isinstance(se, dict) else 0.8
+            vol = ((se.get("volume", 80) / 100.0) if isinstance(se, dict) else 0.8) * (self.se_volume / 100.0)
             nat.play_se(p, vol)
 
     def open_message(self, lines, speaker="", face_name="", face_idx=0, pos=2, bg=0):
@@ -992,8 +1320,16 @@ class ChaosWarriorGame:
         self.choice_idx = max(0, min(default_type, len(choices) - 1)) if choices else 0
         self.choice_cancel = cancel_type
 
-    def open_shop(self, goods):
+    def open_number_input(self, var_id, max_digits):
+        self.num_input_active = True
+        self.num_var_id = var_id
+        self.num_digits = [0] * max(1, min(8, max_digits))
+        self.num_cursor = len(self.num_digits) - 1
+
+    def open_shop(self, goods, shop_key=""):
         self.shop_goods = goods
+        self.shop_key = shop_key
+        self.shop_mode = "buy"
         self.shop_idx = 0
         self.scene = "shop"
 
@@ -1011,6 +1347,11 @@ class ChaosWarriorGame:
             "self_switches": {f"{k[0]}:{k[1]}:{k[2]}": v for k, v in self.self_switches.items()},
             "inventory": self.inventory,
             "actors": {str(k): v.to_dict() for k, v in self.actors.items()},
+            "vehicles": {str(k): v for k, v in self.vehicles.items()},
+            "current_vehicle": self.current_vehicle,
+            "one_time_bought": sorted(self.one_time_bought),
+            "battle_bgm": self.battle_bgm, "victory_me": self.victory_me,
+            "battleback1": self.battleback1,
         }
         with open(os.path.join(self.save_dir, f"slot{slot}.json"), "w", encoding="utf-8") as f:
             json.dump(data, f)
@@ -1037,6 +1378,13 @@ class ChaosWarriorGame:
             ac = ActorState(self.db, int(k))
             ac.from_dict(ad)
             self.actors[int(k)] = ac
+        for k, vd in d.get("vehicles", {}).items():
+            self.vehicles[int(k)] = vd
+        self.current_vehicle = d.get("current_vehicle", -1)
+        self.one_time_bought = set(d.get("one_time_bought", []))
+        self.battle_bgm = d.get("battle_bgm", self.battle_bgm)
+        self.victory_me = d.get("victory_me", self.victory_me)
+        self.battleback1 = d.get("battleback1", "")
         self.pictures.clear()
         self.main_interp = None
         self.load_map(d["map_id"], d["x"], d["y"], d.get("dir", 2))
@@ -1046,9 +1394,12 @@ class ChaosWarriorGame:
         mw, mh = self.map_data["width"], self.map_data["height"]
         if x < 0 or y < 0 or x >= mw or y >= mh:
             return False
+        if self.current_vehicle == 2:  # Airship flies over everything
+            return True
         bit = (1 << (d // 2 - 1)) & 0x0F
+        if self.current_vehicle == 0: bit = 0x0200  # Boat
+        elif self.current_vehicle == 1: bit = 0x0400  # Ship
         tiles = []
-        # Tile events at (x, y) first (matches RPG Maker MZ allTiles)
         for ev in self.events.values():
             if ev.page and not ev.through and ev.tile_id > 0 and ev.x == x and ev.y == y:
                 tiles.append(ev.tile_id)
@@ -1059,12 +1410,21 @@ class ChaosWarriorGame:
                 tiles.append(tid)
         for tid in tiles:
             flag = self.tileset_flags[tid] if tid < len(self.tileset_flags) else 0
-            if (flag & 0x10) != 0:  # [*] No effect on passage
+            if (flag & 0x10) != 0:
                 continue
-            if (flag & bit) == 0:  # [o] Passable
+            if (flag & bit) == 0:
                 return True
-            if (flag & bit) == bit:  # [x] Impassable
+            if (flag & bit) == bit:
                 return False
+        return False
+
+    def is_damage_floor(self, x, y):
+        mw, mh = self.map_data["width"], self.map_data["height"]
+        data = self.map_data["data"]
+        for layer in (3, 2, 1, 0):
+            tid = data[layer * mw * mh + y * mw + x]
+            if tid > 0 and tid < len(self.tileset_flags) and (self.tileset_flags[tid] & 0x100):
+                return True
         return False
 
     def can_move_to(self, x, y, d, ignore_events=False):
@@ -1080,7 +1440,8 @@ class ChaosWarriorGame:
         return True
 
     def move_char(self, char, d):
-        char.direction = d
+        if not getattr(char, "direction_fix", False):
+            char.direction = d
         nx, ny = char.x + DIR_DX[d], char.y + DIR_DY[d]
         if char.through or self.can_move_to(char.x, char.y, d):
             char.x, char.y = nx, ny
@@ -1088,7 +1449,7 @@ class ChaosWarriorGame:
             return True
         return False
 
-    def start_battle(self, troop_id, can_escape=True):
+    def start_battle(self, troop_id, can_escape=True, can_lose=False):
         if troop_id <= 0 or troop_id >= len(self.db.troops) or not self.db.troops[troop_id]:
             return
         troop = self.db.troops[troop_id]
@@ -1099,24 +1460,30 @@ class ChaosWarriorGame:
                 enemies.append({
                     "id": m["enemyId"], "name": ed["name"], "battler": ed["battlerName"],
                     "x": m["x"], "y": m["y"], "hp": ed["params"][0], "mhp": ed["params"][0],
-                    "atk": ed["params"][2], "def": ed["params"][3], "mat": ed["params"][4],
-                    "mdf": ed["params"][5], "agi": ed["params"][6],
+                    "mp": ed["params"][1], "mmp": ed["params"][1],
+                    "atk": ed["params"][2], "_def": ed["params"][3], "mat": ed["params"][4],
+                    "mdf": ed["params"][5], "agi": ed["params"][6], "luk": ed["params"][7],
                     "exp": ed["exp"], "gold": ed["gold"], "actions": ed.get("actions", []),
-                    "alive": True,
+                    "dropItems": ed.get("dropItems", []),
+                    "states": set(), "alive": True,
                 })
-        bg_name = self.map_data.get("battleback1Name", "") or self.db.system.get("battleback1Name", "")
+        bg_name = self.battleback1 or self.map_data.get("battleback1Name", "") or self.db.system.get("battleback1Name", "")
         self.battle = {
-            "enemies": enemies, "can_escape": can_escape, "bg": self.assets.get_img("battlebacks1", bg_name),
-            "phase": "cmd", "actor_idx": 0, "cmd_idx": 0, "target_idx": 0, "sub_idx": 0,
-            "log": [f"{enemies[0]['name']} appeared!" if enemies else "Battle Start!"],
-            "timer": 0,
+            "enemies": enemies, "can_escape": can_escape, "can_lose": can_lose,
+            "bg": self.assets.get_img("battlebacks1", bg_name),
+            "phase": "cmd", "actor_idx": 0, "cmd_idx": 0, "target_idx": 0,
+            "sub_list": [], "sub_idx": 0, "pending_actions": [],
+            "log": [f"{enemies[0]['name']} appeared!" if len(enemies) == 1 else f"{len(enemies)} enemies appeared!"],
+            "result": 0,
         }
-        if self.db.system.get("battleBgm", {}).get("name"):
-            self.play_bgm(self.db.system["battleBgm"])
+        if self.battle_bgm and self.battle_bgm.get("name"):
+            self.play_bgm(self.battle_bgm)
         self.scene = "battle"
 
     def update(self):
         self.anim_tick += 1
+        if self.flash_timer > 0:
+            self.flash_timer -= 1
         if self.scene == "map":
             self._update_map()
         elif self.scene == "menu":
@@ -1129,12 +1496,22 @@ class ChaosWarriorGame:
             self._update_battle()
 
     def _update_map(self):
-        # Message / Choice handling
+        if self.num_input_active:
+            if nat.btnp(BTN_LEFT): self.num_cursor = (self.num_cursor - 1) % len(self.num_digits)
+            elif nat.btnp(BTN_RIGHT): self.num_cursor = (self.num_cursor + 1) % len(self.num_digits)
+            elif nat.btnp(BTN_UP): self.num_digits[self.num_cursor] = (self.num_digits[self.num_cursor] + 1) % 10
+            elif nat.btnp(BTN_DOWN): self.num_digits[self.num_cursor] = (self.num_digits[self.num_cursor] - 1) % 10
+            elif nat.btnp(BTN_OK):
+                val = int("".join(str(d) for d in self.num_digits))
+                self.variables[self.num_var_id] = val
+                self.num_input_active = False
+            elif nat.btnp(BTN_CANCEL):
+                self.num_input_active = False
+            return
+
         if self.choice_active:
-            if nat.btnp(BTN_UP):
-                self.choice_idx = (self.choice_idx - 1) % len(self.choices)
-            elif nat.btnp(BTN_DOWN):
-                self.choice_idx = (self.choice_idx + 1) % len(self.choices)
+            if nat.btnp(BTN_UP): self.choice_idx = (self.choice_idx - 1) % len(self.choices)
+            elif nat.btnp(BTN_DOWN): self.choice_idx = (self.choice_idx + 1) % len(self.choices)
             elif nat.btnp(BTN_OK):
                 self.last_choice = self.choice_idx
                 self.choice_active = False
@@ -1148,14 +1525,24 @@ class ChaosWarriorGame:
                 self.msg_active = False
             return
 
-        # Run parallel events
+        # Run parallel map events
         for ev in list(self.events.values()):
             if ev.parallel_interp:
                 ev.parallel_interp.update()
                 if ev.parallel_interp.done and ev.page and ev.page["trigger"] == 4:
                     ev.parallel_interp = EventInterpreter(self, ev.page["list"], ev.id, parallel=True)
 
-        # Check autorun events if no main interpreter running
+        # Run parallel Common Events (trigger == 2)
+        for cid, interp in list(self.parallel_ce.items()):
+            interp.update()
+            if interp.done:
+                ce = self.db.common_events[cid]
+                if self.switches.get(ce["switchId"], False):
+                    self.parallel_ce[cid] = EventInterpreter(self, ce["list"], 0, parallel=True)
+                else:
+                    self.parallel_ce.pop(cid, None)
+
+        # Autorun events
         if not self.main_interp:
             for ev in self.events.values():
                 if ev.page and ev.page["trigger"] == 3:
@@ -1168,7 +1555,26 @@ class ChaosWarriorGame:
                 self.main_interp = None
             return
 
-        # Smooth player movement interpolation
+        # Random NPC movement (move_type == 1)
+        for ev in self.events.values():
+            if not ev.page or ev.move_type != 1:
+                continue
+            if abs(ev.rx - ev.x) > 0.01 or abs(ev.ry - ev.y) > 0.01:
+                sp = 0.06
+                ev.rx = ev.x if abs(ev.x - ev.rx) <= sp else ev.rx + math.copysign(sp, ev.x - ev.rx)
+                ev.ry = ev.y if abs(ev.y - ev.ry) <= sp else ev.ry + math.copysign(sp, ev.y - ev.ry)
+                ev.pattern = (self.anim_tick // 10) % 4
+            else:
+                ev.move_timer -= 1
+                if ev.move_timer <= 0:
+                    ev.move_timer = random.randint(45, 130)
+                    d = random.choice((2, 4, 6, 8))
+                    nx, ny = ev.x + DIR_DX[d], ev.y + DIR_DY[d]
+                    if not (nx == self.player.x and ny == self.player.y) and self.can_move_to(ev.x, ev.y, d):
+                        if not ev.direction_fix: ev.direction = d
+                        ev.x, ev.y = nx, ny
+
+        # Smooth player movement
         spd = 0.14 if nat.btn(BTN_SHIFT) else 0.10
         moving = abs(self.player.rx - self.player.x) > 0.01 or abs(self.player.ry - self.player.y) > 0.01
         if moving:
@@ -1181,19 +1587,16 @@ class ChaosWarriorGame:
                 self._on_player_step_complete()
             return
 
-        # Open menu
         if self.menu_enabled and (nat.btnp(BTN_MENU) or nat.btnp(BTN_CANCEL)):
             self.scene = "menu"
             self.menu_idx = 0
             self.menu_sub = None
             return
 
-        # Action button -> trigger facing/here event
         if nat.btnp(BTN_OK):
             if self._try_trigger_action():
                 return
 
-        # D-Pad movement
         move_dir = 0
         if nat.btn(BTN_UP): move_dir = 8
         elif nat.btn(BTN_DOWN): move_dir = 2
@@ -1203,7 +1606,6 @@ class ChaosWarriorGame:
         if move_dir:
             self.player.direction = move_dir
             nx, ny = self.player.x + DIR_DX[move_dir], self.player.y + DIR_DY[move_dir]
-            # Check player touch event on target tile
             for ev in self.events.values():
                 if ev.page and ev.x == nx and ev.y == ny and ev.page["trigger"] in (1, 2) and ev.priority == 1:
                     self.main_interp = EventInterpreter(self, ev.page["list"], ev.id)
@@ -1213,22 +1615,32 @@ class ChaosWarriorGame:
                 self.steps += 1
 
     def _on_player_step_complete(self):
-        # Check underfoot player-touch event
+        # Damage floor check
+        if self.current_vehicle < 0 and self.is_damage_floor(self.player.x, self.player.y):
+            for aid in self.party:
+                ac = self.actors[aid]
+                if ac.hp > 1:
+                    ac.hp = max(1, ac.hp - 10)
+            self.flash_rgba = (255, 40, 40, 120)
+            self.flash_timer = 10
+
         for ev in self.events.values():
             if ev.page and ev.x == self.player.x and ev.y == self.player.y and ev.page["trigger"] in (1, 2):
                 self.main_interp = EventInterpreter(self, ev.page["list"], ev.id)
                 return
-        # Random encounter check
+
         enc_list = self.map_data.get("encounterList", [])
-        if self.encounter_enabled and enc_list:
+        if self.encounter_enabled and enc_list and self.current_vehicle != 2:
             self.next_encounter -= 1
             if self.next_encounter <= 0:
                 self.next_encounter = random.randint(12, max(15, self.map_data.get("encounterStep", 30)))
-                e = random.choice(enc_list)
-                self.start_battle(e["troopId"], can_escape=True)
+                reg = self.get_location_info(6, self.player.x, self.player.y)
+                cands = [e for e in enc_list if not e.get("regionSet") or reg in e["regionSet"]]
+                if cands:
+                    e = random.choice(cands)
+                    self.start_battle(e["troopId"], can_escape=True)
 
     def _try_trigger_action(self):
-        # Underfoot first, then facing tile
         fx = self.player.x + DIR_DX[self.player.direction]
         fy = self.player.y + DIR_DY[self.player.direction]
         for (tx, ty) in ((self.player.x, self.player.y), (fx, fy)):
@@ -1236,26 +1648,86 @@ class ChaosWarriorGame:
                 if ev.page and ev.x == tx and ev.y == ty and ev.page["trigger"] == 0:
                     self.main_interp = EventInterpreter(self, ev.page["list"], ev.id)
                     return True
+        # Check vehicle boarding/disembarking on OK
+        if self.current_vehicle >= 0:
+            self.toggle_vehicle()
+            return True
+        for vid, v in self.vehicles.items():
+            if v["map_id"] == self.map_id and ((v["x"] == fx and v["y"] == fy) or (v["x"] == self.player.x and v["y"] == self.player.y)):
+                self.toggle_vehicle()
+                return True
         return False
 
+    def _get_owned_equips_for_slot(self, slot_idx):
+        res = [(0, "(Unequip)")]
+        if slot_idx == 0:
+            for wid, cnt in self.inventory["weapon"].items():
+                if cnt > 0 and wid < len(self.db.weapons) and self.db.weapons[wid]:
+                    res.append((wid, f"{self.db.weapons[wid]['name']} x{cnt}"))
+        else:
+            etype = slot_idx + 1  # RPG Maker MZ: etypeId 2=Shield, 3=Head, 4=Body, 5=Accessory
+            for aid, cnt in self.inventory["armor"].items():
+                if cnt > 0 and aid < len(self.db.armors) and self.db.armors[aid]:
+                    if self.db.armors[aid].get("etypeId") == etype:
+                        res.append((aid, f"{self.db.armors[aid]['name']} x{cnt}"))
+        return res
+
     def _update_menu(self):
-        opts = ["Items", "Equip", "Status", "Save", "Load", "Quit"]
+        opts = ["Items", "Skills", "Equip", "Status", "Save", "Load", "Quit"]
         if self.menu_sub is None:
             if nat.btnp(BTN_UP): self.menu_idx = (self.menu_idx - 1) % len(opts)
             elif nat.btnp(BTN_DOWN): self.menu_idx = (self.menu_idx + 1) % len(opts)
             elif nat.btnp(BTN_CANCEL) or nat.btnp(BTN_MENU): self.scene = "map"
             elif nat.btnp(BTN_OK):
                 sel = opts[self.menu_idx]
-                if sel == "Save": self.open_save_menu("save")
+                if sel == "Save":
+                    if self.save_enabled: self.open_save_menu("save")
                 elif sel == "Load": self.open_save_menu("load")
                 elif sel == "Quit": nat.quit()
                 else:
                     self.menu_sub = sel
                     self.menu_sub_idx = 0
+                    self.menu_actor_idx = 0
+                    self.equip_slot_idx = 0
+                    self.equip_picking = False
         else:
+            if self.menu_sub == "Equip":
+                if not self.party:
+                    self.menu_sub = None
+                    return
+                ac = self.actors[self.party[self.menu_actor_idx % len(self.party)]]
+                if not self.equip_picking:
+                    if nat.btnp(BTN_CANCEL): self.menu_sub = None
+                    elif nat.btnp(BTN_PAGEUP) or nat.btnp(BTN_LEFT): self.menu_actor_idx = (self.menu_actor_idx - 1) % len(self.party)
+                    elif nat.btnp(BTN_PAGEDOWN) or nat.btnp(BTN_RIGHT): self.menu_actor_idx = (self.menu_actor_idx + 1) % len(self.party)
+                    elif nat.btnp(BTN_UP): self.equip_slot_idx = (self.equip_slot_idx - 1) % 5
+                    elif nat.btnp(BTN_DOWN): self.equip_slot_idx = (self.equip_slot_idx + 1) % 5
+                    elif nat.btnp(BTN_OK):
+                        self.equip_picking = True
+                        self.equip_pick_idx = 0
+                else:
+                    cands = self._get_owned_equips_for_slot(self.equip_slot_idx)
+                    if nat.btnp(BTN_CANCEL): self.equip_picking = False
+                    elif nat.btnp(BTN_UP): self.equip_pick_idx = (self.equip_pick_idx - 1) % len(cands)
+                    elif nat.btnp(BTN_DOWN): self.equip_pick_idx = (self.equip_pick_idx + 1) % len(cands)
+                    elif nat.btnp(BTN_OK):
+                        new_id = cands[self.equip_pick_idx][0]
+                        kind = "weapon" if self.equip_slot_idx == 0 else "armor"
+                        old_id = ac.equips[self.equip_slot_idx]
+                        if old_id > 0:
+                            self.gain_item(kind, old_id, 1)
+                        if new_id > 0:
+                            self.gain_item(kind, new_id, -1)
+                        ac.equips[self.equip_slot_idx] = new_id
+                        ac.hp = min(ac.hp, ac.mhp)
+                        ac.mp = min(ac.mp, ac.mmp)
+                        self.equip_picking = False
+                return
+
             if nat.btnp(BTN_CANCEL):
                 self.menu_sub = None
                 return
+
             if self.menu_sub == "Items":
                 items = [(iid, cnt) for iid, cnt in self.inventory["item"].items() if cnt > 0]
                 if items:
@@ -1269,8 +1741,26 @@ class ChaosWarriorGame:
                             for eff in it.get("effects", []):
                                 if eff["code"] == 11: ac.hp = min(ac.mhp, ac.hp + int(eff["value2"] + ac.mhp * eff["value1"]))
                                 elif eff["code"] == 12: ac.mp = min(ac.mmp, ac.mp + int(eff["value2"] + ac.mmp * eff["value1"]))
+                                elif eff["code"] == 22: ac.remove_state(eff["dataId"])
                             if it.get("consumable", True):
                                 self.gain_item("item", iid, -1)
+                                self.menu_sub_idx = max(0, min(self.menu_sub_idx, len(self.inventory["item"]) - 1))
+            elif self.menu_sub == "Skills" and self.party:
+                if nat.btnp(BTN_LEFT) or nat.btnp(BTN_PAGEUP): self.menu_actor_idx = (self.menu_actor_idx - 1) % len(self.party)
+                elif nat.btnp(BTN_RIGHT) or nat.btnp(BTN_PAGEDOWN): self.menu_actor_idx = (self.menu_actor_idx + 1) % len(self.party)
+                ac = self.actors[self.party[self.menu_actor_idx % len(self.party)]]
+                sks = [self.db.skills[sid] for sid in sorted(ac.skills) if sid < len(self.db.skills) and self.db.skills[sid] and self.db.skills[sid].get("occasion", 0) in (0, 2)]
+                if sks:
+                    if nat.btnp(BTN_UP): self.menu_sub_idx = (self.menu_sub_idx - 1) % len(sks)
+                    elif nat.btnp(BTN_DOWN): self.menu_sub_idx = (self.menu_sub_idx + 1) % len(sks)
+                    elif nat.btnp(BTN_OK):
+                        sk = sks[self.menu_sub_idx % len(sks)]
+                        if ac.mp >= sk.get("mpCost", 0):
+                            ac.mp -= sk.get("mpCost", 0)
+                            if sk["damage"]["type"] == 3:  # HP Recover
+                                val = abs(eval_damage_formula(sk["damage"]["formula"], ac.as_proxy(), ac.as_proxy(), self.variables))
+                                for aid in self.party:
+                                    self.actors[aid].hp = min(self.actors[aid].mhp, self.actors[aid].hp + val)
 
     def _update_saveload(self):
         if nat.btnp(BTN_UP): self.save_idx = (self.save_idx - 1) % 6
@@ -1288,70 +1778,201 @@ class ChaosWarriorGame:
         if nat.btnp(BTN_CANCEL):
             self.scene = "map"
             return
-        if not self.shop_goods:
+        if nat.btnp(BTN_LEFT) or nat.btnp(BTN_RIGHT):
+            self.shop_mode = "sell" if self.shop_mode == "buy" else "buy"
+            self.shop_idx = 0
             return
-        if nat.btnp(BTN_UP): self.shop_idx = (self.shop_idx - 1) % len(self.shop_goods)
-        elif nat.btnp(BTN_DOWN): self.shop_idx = (self.shop_idx + 1) % len(self.shop_goods)
-        elif nat.btnp(BTN_OK):
-            gtype, gid, custom_price, price_val = self.shop_goods[self.shop_idx]
-            tbl = [self.db.items, self.db.weapons, self.db.armors][gtype]
-            kind = ["item", "weapon", "armor"][gtype]
-            obj = tbl[gid]
-            price = price_val if custom_price else obj["price"]
-            if self.gold >= price:
-                self.gold -= price
-                self.gain_item(kind, gid, 1)
+        if self.shop_mode == "buy":
+            avail = []
+            for idx, g in enumerate(self.shop_goods):
+                key = f"{self.shop_key}:{idx}"
+                if self.one_time_mode and key in self.one_time_bought:
+                    continue
+                avail.append((idx, g))
+            if not avail:
+                return
+            if nat.btnp(BTN_UP): self.shop_idx = (self.shop_idx - 1) % len(avail)
+            elif nat.btnp(BTN_DOWN): self.shop_idx = (self.shop_idx + 1) % len(avail)
+            elif nat.btnp(BTN_OK):
+                orig_idx, g = avail[self.shop_idx % len(avail)]
+                gtype, gid, custom_price, price_val = g
+                tbl = [self.db.items, self.db.weapons, self.db.armors][gtype]
+                kind = ["item", "weapon", "armor"][gtype]
+                obj = tbl[gid]
+                price = price_val if custom_price else obj["price"]
+                if self.gold >= price:
+                    self.gold -= price
+                    self.gain_item(kind, gid, 1)
+                    if self.one_time_mode:
+                        self.one_time_bought.add(f"{self.shop_key}:{orig_idx}")
+        else:
+            sellable = []
+            for kind, tbl in (("item", self.db.items), ("weapon", self.db.weapons), ("armor", self.db.armors)):
+                for gid, cnt in self.inventory[kind].items():
+                    if cnt > 0 and gid < len(tbl) and tbl[gid] and tbl[gid]["price"] > 0:
+                        sellable.append((kind, gid, tbl[gid], cnt))
+            if not sellable:
+                return
+            if nat.btnp(BTN_UP): self.shop_idx = (self.shop_idx - 1) % len(sellable)
+            elif nat.btnp(BTN_DOWN): self.shop_idx = (self.shop_idx + 1) % len(sellable)
+            elif nat.btnp(BTN_OK):
+                kind, gid, obj, _ = sellable[self.shop_idx % len(sellable)]
+                self.gold += obj["price"] // 2
+                self.gain_item(kind, gid, -1)
 
     def _update_battle(self):
         b = self.battle
         if b["phase"] == "end":
             if nat.btnp(BTN_OK) or nat.btnp(BTN_CANCEL):
+                self.last_battle_result = b["result"]
                 self.scene = "map"
                 if self.map_data.get("autoplayBgm") and self.map_data.get("bgm", {}).get("name"):
                     self.play_bgm(self.map_data["bgm"])
             return
 
         if b["phase"] == "cmd":
-            cmds = ["Attack", "Skill", "Guard", "Escape"]
+            cmds = ["Attack", "Skill", "Item", "Guard", "Escape"]
             if nat.btnp(BTN_UP): b["cmd_idx"] = (b["cmd_idx"] - 1) % len(cmds)
             elif nat.btnp(BTN_DOWN): b["cmd_idx"] = (b["cmd_idx"] + 1) % len(cmds)
             elif nat.btnp(BTN_OK):
                 sel = cmds[b["cmd_idx"]]
-                if sel == "Escape" and b["can_escape"]:
-                    b["log"].append("Escaped safely!")
-                    b["phase"] = "end"
-                    return
-                self._execute_battle_turn(sel)
+                if sel == "Escape":
+                    if b["can_escape"] and random.random() < 0.75:
+                        b["log"] = ["Escaped safely!"]
+                        b["result"] = 1
+                        b["phase"] = "end"
+                    else:
+                        b["log"] = ["Failed to escape!"]
+                        self._execute_battle_turn(("guard", None, 0))
+                elif sel == "Attack":
+                    alive = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
+                    b["target_idx"] = alive[0] if alive else 0
+                    b["phase"] = "target"
+                    b["pending_kind"] = ("attack", None)
+                elif sel == "Skill":
+                    ac = self.actors[self.party[0]]
+                    sks = [self.db.skills[sid] for sid in sorted(ac.skills) if sid < len(self.db.skills) and self.db.skills[sid] and self.db.skills[sid].get("occasion", 0) in (0, 1)]
+                    if sks:
+                        b["sub_list"] = sks
+                        b["sub_idx"] = 0
+                        b["phase"] = "skill"
+                elif sel == "Item":
+                    its = [(self.db.items[iid], cnt) for iid, cnt in self.inventory["item"].items() if cnt > 0 and iid < len(self.db.items) and self.db.items[iid]]
+                    if its:
+                        b["sub_list"] = its
+                        b["sub_idx"] = 0
+                        b["phase"] = "item"
+                elif sel == "Guard":
+                    self._execute_battle_turn(("guard", None, 0))
 
-    def _execute_battle_turn(self, action):
+        elif b["phase"] == "skill":
+            if nat.btnp(BTN_CANCEL): b["phase"] = "cmd"
+            elif nat.btnp(BTN_UP): b["sub_idx"] = (b["sub_idx"] - 1) % len(b["sub_list"])
+            elif nat.btnp(BTN_DOWN): b["sub_idx"] = (b["sub_idx"] + 1) % len(b["sub_list"])
+            elif nat.btnp(BTN_OK):
+                sk = b["sub_list"][b["sub_idx"]]
+                ac = self.actors[self.party[0]]
+                if ac.mp >= sk.get("mpCost", 0):
+                    if sk["scope"] in (1,):  # Single enemy
+                        alive = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
+                        b["target_idx"] = alive[0] if alive else 0
+                        b["pending_kind"] = ("skill", sk)
+                        b["phase"] = "target"
+                    else:
+                        self._execute_battle_turn(("skill", sk, 0))
+                        if b["phase"] != "end": b["phase"] = "cmd"
+
+        elif b["phase"] == "item":
+            if nat.btnp(BTN_CANCEL): b["phase"] = "cmd"
+            elif nat.btnp(BTN_UP): b["sub_idx"] = (b["sub_idx"] - 1) % len(b["sub_list"])
+            elif nat.btnp(BTN_DOWN): b["sub_idx"] = (b["sub_idx"] + 1) % len(b["sub_list"])
+            elif nat.btnp(BTN_OK):
+                it, _ = b["sub_list"][b["sub_idx"]]
+                self._execute_battle_turn(("item", it, 0))
+                if b["phase"] != "end": b["phase"] = "cmd"
+
+        elif b["phase"] == "target":
+            alive = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
+            if not alive:
+                b["phase"] = "cmd"
+                return
+            pos = alive.index(b["target_idx"]) if b["target_idx"] in alive else 0
+            if nat.btnp(BTN_CANCEL): b["phase"] = "cmd"
+            elif nat.btnp(BTN_LEFT) or nat.btnp(BTN_UP): b["target_idx"] = alive[(pos - 1) % len(alive)]
+            elif nat.btnp(BTN_RIGHT) or nat.btnp(BTN_DOWN): b["target_idx"] = alive[(pos + 1) % len(alive)]
+            elif nat.btnp(BTN_OK):
+                kind, obj = b["pending_kind"]
+                self._execute_battle_turn((kind, obj, b["target_idx"]))
+                if b["phase"] != "end": b["phase"] = "cmd"
+
+    def _apply_skill_or_item(self, user_proxy, user_name, action_obj, targets_enemies, targets_allies, log):
+        dmg_info = action_obj.get("damage", {})
+        dtype = dmg_info.get("type", 0)
+        formula = dmg_info.get("formula", "")
+        var_pct = dmg_info.get("variance", 20) / 100.0
+        if dtype in (1, 2, 5, 6):  # Damage to enemies
+            for e in targets_enemies:
+                if not e["alive"]:
+                    continue
+                val = eval_damage_formula(formula, user_proxy, FormulaProxy(e), self.variables)
+                val = max(1, int(val * random.uniform(1.0 - var_pct, 1.0 + var_pct)))
+                if dtype in (1, 5):
+                    e["hp"] = max(0, e["hp"] - val)
+                    log.append(f"{user_name} uses {action_obj['name']}! {val} dmg to {e['name']}!")
+                    if e["hp"] <= 0:
+                        e["alive"] = False
+                        log.append(f"{e['name']} defeated!")
+        elif dtype in (3, 4):  # Recover allies
+            for ac in targets_allies:
+                val = abs(eval_damage_formula(formula, user_proxy, ac.as_proxy(), self.variables))
+                if dtype == 3:
+                    ac.hp = min(ac.mhp, ac.hp + val)
+                    log.append(f"{ac.name} recovers {val} HP!")
+                else:
+                    ac.mp = min(ac.mmp, ac.mp + val)
+                    log.append(f"{ac.name} recovers {val} MP!")
+        for eff in action_obj.get("effects", []):
+            if eff["code"] == 11:
+                for ac in targets_allies:
+                    ac.hp = min(ac.mhp, ac.hp + int(eff["value2"] + ac.mhp * eff["value1"]))
+            elif eff["code"] == 12:
+                for ac in targets_allies:
+                    ac.mp = min(ac.mmp, ac.mp + int(eff["value2"] + ac.mmp * eff["value1"]))
+            elif eff["code"] == 21 and random.random() < eff.get("value1", 1.0):
+                for e in targets_enemies:
+                    if e["alive"]: e["states"].add(eff["dataId"])
+            elif eff["code"] == 22:
+                for ac in targets_allies: ac.remove_state(eff["dataId"])
+
+    def _execute_battle_turn(self, player_action):
         b = self.battle
-        alive_enemies = [e for e in b["enemies"] if e["alive"]]
-        if not alive_enemies:
-            b["phase"] = "end"
-            return
+        kind, obj, tidx = player_action
         b["log"] = []
-        # Player party acts
-        for aid in self.party:
+        guarding = (kind == "guard")
+
+        # Party actions
+        for p_idx, aid in enumerate(self.party):
             ac = self.actors[aid]
             if ac.hp <= 0:
                 continue
-            target = next((e for e in b["enemies"] if e["alive"]), None)
-            if not target:
+            target_e = b["enemies"][tidx] if (0 <= tidx < len(b["enemies"]) and b["enemies"][tidx]["alive"]) else next((e for e in b["enemies"] if e["alive"]), None)
+            if not target_e:
                 break
-            if action == "Guard":
+            if p_idx == 0 and kind == "guard":
                 b["log"].append(f"{ac.name} defends!")
-            elif action == "Skill" and ac.mp >= 5:
-                ac.mp -= 5
-                dmg = max(1, int((ac.mat * 4 - target["mdf"] * 2) * random.uniform(0.9, 1.1)))
-                target["hp"] = max(0, target["hp"] - dmg)
-                b["log"].append(f"{ac.name} casts magic! {dmg} dmg to {target['name']}!")
+            elif p_idx == 0 and kind == "skill" and obj:
+                ac.mp = max(0, ac.mp - obj.get("mpCost", 0))
+                scope = obj.get("scope", 1)
+                t_en = [e for e in b["enemies"] if e["alive"]] if scope in (2, 3, 4, 5, 6) else [target_e]
+                t_al = [self.actors[a] for a in self.party] if scope in (8, 10, 13) else [ac]
+                self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, t_en, t_al, b["log"])
+            elif p_idx == 0 and kind == "item" and obj:
+                if obj.get("consumable", True):
+                    self.gain_item("item", obj["id"], -1)
+                self._apply_skill_or_item(ac.as_proxy(), ac.name, obj, [target_e], [self.actors[a] for a in self.party], b["log"])
             else:
-                dmg = max(1, int((ac.atk * 4 - target["def"] * 2) * random.uniform(0.9, 1.1)))
-                target["hp"] = max(0, target["hp"] - dmg)
-                b["log"].append(f"{ac.name} attacks {target['name']} for {dmg}!")
-            if target["hp"] <= 0:
-                target["alive"] = False
-                b["log"].append(f"{target['name']} defeated!")
+                atk_skill = self.db.skills[1] if len(self.db.skills) > 1 and self.db.skills[1] else {"name": "Attack", "damage": {"type": 1, "formula": "a.atk * 4 - b.def * 2", "variance": 15}}
+                self._apply_skill_or_item(ac.as_proxy(), ac.name, atk_skill, [target_e], [ac], b["log"])
 
         # Victory check
         if not any(e["alive"] for e in b["enemies"]):
@@ -1359,13 +1980,21 @@ class ChaosWarriorGame:
             gold = sum(e["gold"] for e in b["enemies"])
             self.gold += gold
             b["log"].append(f"Victory! +{exp} EXP, +{gold}G")
+            for e in b["enemies"]:
+                for dr in e.get("dropItems", []):
+                    if dr["kind"] > 0 and dr["denominator"] > 0 and random.randint(1, dr["denominator"]) == 1:
+                        kname = {1: "item", 2: "weapon", 3: "armor"}[dr["kind"]]
+                        self.gain_item(kname, dr["dataId"], 1)
             for aid in self.party:
                 if self.actors[aid].gain_exp(exp):
-                    b["log"].append(f"{self.actors[aid].name} leveled up to LV {self.actors[aid].level}!")
+                    b["log"].append(f"{self.actors[aid].name} reached LV {self.actors[aid].level}!")
+            if self.victory_me and self.victory_me.get("name"):
+                self.play_me(self.victory_me)
+            b["result"] = 0
             b["phase"] = "end"
             return
 
-        # Enemies act
+        # Enemies act using real enemy action lists
         for e in b["enemies"]:
             if not e["alive"]:
                 continue
@@ -1373,16 +2002,27 @@ class ChaosWarriorGame:
             if not living:
                 break
             ac = random.choice(living)
-            dmg = max(1, int((e["atk"] * 4 - ac.def_ * 2) * random.uniform(0.85, 1.15)))
-            if action == "Guard":
-                dmg = max(1, dmg // 2)
-            ac.hp = max(0, ac.hp - dmg)
-            b["log"].append(f"{e['name']} hits {ac.name} for {dmg}!")
+            acts = e.get("actions", [])
+            sid = random.choice(acts)["skillId"] if acts else 1
+            sk = self.db.skills[sid] if 0 < sid < len(self.db.skills) and self.db.skills[sid] else None
+            if sk and sk["damage"]["type"] in (1, 5):
+                dmg = eval_damage_formula(sk["damage"]["formula"], FormulaProxy(e), ac.as_proxy(), self.variables)
+                dmg = max(1, int(dmg * random.uniform(0.85, 1.15)))
+                if guarding: dmg = max(1, dmg // 2)
+                ac.hp = max(0, ac.hp - dmg)
+                b["log"].append(f"{e['name']} uses {sk['name']}! {dmg} dmg to {ac.name}!")
+            else:
+                dmg = max(1, int((e["atk"] * 4 - ac.def_ * 2) * random.uniform(0.85, 1.15)))
+                if guarding: dmg = max(1, dmg // 2)
+                ac.hp = max(0, ac.hp - dmg)
+                b["log"].append(f"{e['name']} hits {ac.name} for {dmg}!")
 
         if not any(self.actors[aid].hp > 0 for aid in self.party):
             b["log"].append("Party defeated...")
-            for aid in self.party:
-                self.actors[aid].recover_all()
+            b["result"] = 2
+            if not b["can_lose"]:
+                for aid in self.party:
+                    self.actors[aid].recover_all()
             b["phase"] = "end"
 
     def draw(self):
@@ -1397,6 +2037,9 @@ class ChaosWarriorGame:
                 self._draw_saveload()
             elif self.scene == "shop":
                 self._draw_shop()
+        if self.flash_timer > 0:
+            r, g, b, a = self.flash_rgba
+            nat.fill_rect(0, 0, CW_W, CW_H, r, g, b, int(a * self.flash_timer / 15.0))
         if self.fade_alpha > 0:
             nat.fill_rect(0, 0, CW_W, CW_H, 0, 0, 0, self.fade_alpha)
 
@@ -1430,34 +2073,45 @@ class ChaosWarriorGame:
         cam_y = max(0, min(cam_y, max(0, mh * TILE - CW_H)))
         af = (self.anim_tick // 24) & 3
 
-        # Lower tile pass (all 4 layers where star flag 0x10 is NOT set)
         for layer in (0, 1, 2, 3):
             nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, layer, self.tileset_surfs, af, self.tileset_flags, 0)
 
-        # Draw events + player sorted by Y
         drawables = []
         for ev in self.events.values():
             if ev.page and not ev.transparent:
                 drawables.append((ev.ry, ev.priority, "ev", ev))
+        for vid, v in self.vehicles.items():
+            if vid != self.current_vehicle and v["map_id"] == self.map_id and v["character_name"]:
+                drawables.append((float(v["y"]), 1, "veh", v))
         if not self.player_transparent and self.party:
             drawables.append((self.player.ry, 1, "pl", self.player))
         drawables.sort(key=lambda t: (t[1], t[0]))
 
         for _, _, kind, obj in drawables:
-            px = int(obj.rx * TILE) - cam_x
-            py = int(obj.ry * TILE) - cam_y
             if kind == "pl":
-                ac = self.actors[self.party[0]]
-                self._draw_char_sprite(ac.character_name, ac.character_index, obj.direction, obj.pattern, px, py)
+                px = int(obj.rx * TILE) - cam_x
+                py = int(obj.ry * TILE) - cam_y
+                if self.current_vehicle >= 0:
+                    v = self.vehicles[self.current_vehicle]
+                    self._draw_char_sprite(v["character_name"], v["character_index"], obj.direction, obj.pattern, px, py)
+                else:
+                    ac = self.actors[self.party[0]]
+                    self._draw_char_sprite(ac.character_name, ac.character_index, obj.direction, obj.pattern, px, py)
+            elif kind == "veh":
+                px = int(obj["x"] * TILE) - cam_x
+                py = int(obj["y"] * TILE) - cam_y
+                self._draw_char_sprite(obj["character_name"], obj["character_index"], 2, 1, px, py)
             else:
+                px = int(obj.rx * TILE) - cam_x
+                py = int(obj.ry * TILE) - cam_y
                 if obj.character_name:
                     self._draw_char_sprite(obj.character_name, obj.character_index, obj.direction, obj.pattern, px, py)
+                elif obj.tile_id > 0:
+                    nat.draw_tile(obj.tile_id, px, py, self.tileset_surfs, af)
 
-        # Upper tile pass (only star tiles where flag & 0x10 != 0)
         for layer in (0, 1, 2, 3):
             nat.draw_tilemap_layer(self.map_data["data"], mw, mh, cam_x, cam_y, layer, self.tileset_surfs, af, self.tileset_flags, 1)
 
-        # Pictures
         for pid in sorted(self.pictures.keys()):
             pic = self.pictures[pid]
             surf = self.assets.get_img("pictures", pic["name"])
@@ -1468,14 +2122,12 @@ class ChaosWarriorGame:
                 dy = int(pic["y"] - (dh // 2 if pic["origin"] == 1 else 0))
                 nat.blit_scaled(surf, dx, dy, dw, dh, 0, 0, surf.width, surf.height, int(pic["opacity"]), 0xFFFFFF)
 
-        # On custom Title Screen map (Map039), draw Menu Pointer actor above title picture
         if self.map_id == 39 and not self.player_transparent and self.party:
             ac = self.actors[self.party[0]]
             px = int(self.player.rx * TILE) - cam_x
             py = int(self.player.ry * TILE) - cam_y
             self._draw_char_sprite(ac.character_name, ac.character_index, self.player.direction, self.player.pattern, px, py)
 
-        # Message box
         if self.msg_active:
             my = 16 if self.msg_pos == 0 else (220 if self.msg_pos == 1 else CW_H - 180)
             nat.draw_window(self.assets.win_img, 16, my, CW_W - 32, 164, 230)
@@ -1485,31 +2137,38 @@ class ChaosWarriorGame:
                 nat.blit(self.msg_face[0], 32, my + 10, (fi % 4) * 144, (fi // 4) * 144, 144, 144, 255, 0xFFFFFF)
                 tx = 190
             if self.msg_speaker:
-                nat.draw_window(self.assets.win_img, 16, my - 44, 240, 42, 230)
+                nat.draw_window(self.assets.win_img, 16, my - 44, 260, 42, 230)
                 self.assets.draw_text(self.msg_speaker, 32, my - 32, 0xFFFFA0)
             for idx, line in enumerate(self.msg_lines[:4]):
                 self.assets.draw_text(line, tx, my + 20 + idx * 32, 0xFFFFFF, max_w=CW_W - tx - 32)
 
-        # Choice box
         if self.choice_active:
             ch_h = len(self.choices) * 36 + 24
-            ch_w = 280
+            ch_w = 300
             cx = CW_W - ch_w - 24
             cy = CW_H - ch_h - 190
             nat.draw_window(self.assets.win_img, cx, cy, ch_w, ch_h, 235)
             for i, c in enumerate(self.choices):
                 col = 0xFFFF40 if i == self.choice_idx else 0xFFFFFF
-                prefix = "> " if i == self.choice_idx else "  "
-                self.assets.draw_text(prefix + c, cx + 16, cy + 14 + i * 36, col)
+                self.assets.draw_text(("> " if i == self.choice_idx else "  ") + c, cx + 16, cy + 14 + i * 36, col)
+
+        if self.num_input_active:
+            nw = len(self.num_digits) * 44 + 48
+            nx = (CW_W - nw) // 2
+            ny = CW_H - 280
+            nat.draw_window(self.assets.win_img, nx, ny, nw, 84, 240)
+            for i, d in enumerate(self.num_digits):
+                col = 0xFFFF40 if i == self.num_cursor else 0xFFFFFF
+                self.assets.draw_text(str(d), nx + 28 + i * 44, ny + 30, col, scale=1.5)
 
     def _draw_menu(self):
-        nat.draw_window(self.assets.win_img, 16, 16, 220, 260, 235)
-        opts = ["Items", "Equip", "Status", "Save", "Load", "Quit"]
+        nat.draw_window(self.assets.win_img, 16, 16, 220, 290, 235)
+        opts = ["Items", "Skills", "Equip", "Status", "Save", "Load", "Quit"]
         for i, o in enumerate(opts):
-            col = 0xFFFF40 if i == self.menu_idx else 0xFFFFFF
-            self.assets.draw_text(("> " if i == self.menu_idx else "  ") + o, 32, 34 + i * 36, col)
-        nat.draw_window(self.assets.win_img, 16, 286, 220, 64, 235)
-        self.assets.draw_text(f"Gold: {self.gold}G", 32, 308, 0xFFFFA0)
+            col = 0xFFFF40 if i == self.menu_idx else (0x808080 if (o == "Save" and not self.save_enabled) else 0xFFFFFF)
+            self.assets.draw_text(("> " if i == self.menu_idx else "  ") + o, 32, 30 + i * 36, col)
+        nat.draw_window(self.assets.win_img, 16, 316, 220, 64, 235)
+        self.assets.draw_text(f"Gold: {self.gold}G", 32, 338, 0xFFFFA0)
 
         nat.draw_window(self.assets.win_img, 248, 16, CW_W - 264, CW_H - 32, 235)
         if self.menu_sub == "Items":
@@ -1519,12 +2178,39 @@ class ChaosWarriorGame:
                 self.assets.draw_text("(No items)", 270, 74, 0xA0A0A0)
             for i, (iid, cnt) in enumerate(items[:14]):
                 col = 0xFFFF40 if i == self.menu_sub_idx else 0xFFFFFF
-                self.assets.draw_text(f"{self.db.items[iid]['name']} x{cnt}", 270, 72 + i * 32, col)
+                self.assets.draw_text(f"{'> ' if i == self.menu_sub_idx else '  '}{self.db.items[iid]['name']} x{cnt}", 270, 72 + i * 32, col)
+        elif self.menu_sub == "Skills" and self.party:
+            ac = self.actors[self.party[self.menu_actor_idx % len(self.party)]]
+            self.assets.draw_text(f"SKILLS - {ac.name} (MP {ac.mp}/{ac.mmp})", 270, 32, 0xFFFFA0)
+            sks = [self.db.skills[sid] for sid in sorted(ac.skills) if sid < len(self.db.skills) and self.db.skills[sid]]
+            for i, sk in enumerate(sks[:14]):
+                col = 0xFFFF40 if i == self.menu_sub_idx else 0xFFFFFF
+                self.assets.draw_text(f"{'> ' if i == self.menu_sub_idx else '  '}{sk['name']}  ({sk.get('mpCost', 0)} MP)", 270, 72 + i * 32, col)
+        elif self.menu_sub == "Equip" and self.party:
+            ac = self.actors[self.party[self.menu_actor_idx % len(self.party)]]
+            self.assets.draw_text(f"EQUIP - {ac.name} (L/R: Actor)", 270, 32, 0xFFFFA0)
+            self.assets.draw_text(f"ATK:{ac.atk} DEF:{ac.def_} MAT:{ac.mat} AGI:{ac.agi}", 270, 62, 0x99CCFF)
+            slot_names = ["Weapon", "Shield", "Head", "Body", "Accessory"]
+            for i, sn in enumerate(slot_names):
+                eq_id = ac.equips[i]
+                ename = "(None)"
+                if eq_id > 0:
+                    tbl = self.db.weapons if i == 0 else self.db.armors
+                    if eq_id < len(tbl) and tbl[eq_id]:
+                        ename = tbl[eq_id]["name"]
+                col = 0xFFFF40 if (not self.equip_picking and i == self.equip_slot_idx) else 0xFFFFFF
+                self.assets.draw_text(f"{'> ' if i == self.equip_slot_idx else '  '}{sn}: {ename}", 270, 102 + i * 36, col)
+            if self.equip_picking:
+                nat.draw_window(self.assets.win_img, 270, 290, 500, 280, 245)
+                cands = self._get_owned_equips_for_slot(self.equip_slot_idx)
+                for i, (_, label) in enumerate(cands[:7]):
+                    col = 0xFFFF40 if i == self.equip_pick_idx else 0xFFFFFF
+                    self.assets.draw_text(("> " if i == self.equip_pick_idx else "  ") + label, 290, 308 + i * 34, col)
         else:
             for i, aid in enumerate(self.party):
                 ac = self.actors[aid]
-                ry = 36 + i * 120
-                self.assets.draw_text(f"{ac.name}   LV {ac.level}", 270, ry, 0xFFFFFF)
+                ry = 36 + i * 124
+                self.assets.draw_text(f"{ac.name}   LV {ac.level}  (EXP {ac.exp}/{ac.next_level_exp()})", 270, ry, 0xFFFFFF)
                 self.assets.draw_text(f"HP: {ac.hp}/{ac.mhp}   MP: {ac.mp}/{ac.mmp}", 270, ry + 30, 0x66CC40)
                 self.assets.draw_text(f"ATK:{ac.atk} DEF:{ac.def_} MAT:{ac.mat} AGI:{ac.agi}", 270, ry + 60, 0x99CCFF)
 
@@ -1540,38 +2226,69 @@ class ChaosWarriorGame:
 
     def _draw_shop(self):
         nat.draw_window(self.assets.win_img, 40, 40, CW_W - 80, CW_H - 80, 240)
-        self.assets.draw_text(f"SHOP   Gold: {self.gold}G", 64, 62, 0xFFFFA0)
-        for i, g in enumerate(self.shop_goods[:12]):
-            tbl = [self.db.items, self.db.weapons, self.db.armors][g[0]]
-            obj = tbl[g[1]]
-            price = g[3] if g[2] else obj["price"]
-            col = 0xFFFF40 if i == self.shop_idx else 0xFFFFFF
-            self.assets.draw_text(f"{'> ' if i == self.shop_idx else '  '}{obj['name']}  -  {price}G", 64, 110 + i * 36, col)
+        self.assets.draw_text(f"SHOP [{self.shop_mode.upper()}] (L/R switch)  Gold: {self.gold}G", 64, 62, 0xFFFFA0)
+        if self.shop_mode == "buy":
+            avail = [(idx, g) for idx, g in enumerate(self.shop_goods) if not (self.one_time_mode and f"{self.shop_key}:{idx}" in self.one_time_bought)]
+            for i, (_, g) in enumerate(avail[:12]):
+                tbl = [self.db.items, self.db.weapons, self.db.armors][g[0]]
+                obj = tbl[g[1]]
+                price = g[3] if g[2] else obj["price"]
+                col = 0xFFFF40 if i == self.shop_idx else 0xFFFFFF
+                self.assets.draw_text(f"{'> ' if i == self.shop_idx else '  '}{obj['name']}  -  {price}G", 64, 110 + i * 36, col)
+        else:
+            sellable = []
+            for kind, tbl in (("item", self.db.items), ("weapon", self.db.weapons), ("armor", self.db.armors)):
+                for gid, cnt in self.inventory[kind].items():
+                    if cnt > 0 and gid < len(tbl) and tbl[gid] and tbl[gid]["price"] > 0:
+                        sellable.append((tbl[gid], cnt))
+            for i, (obj, cnt) in enumerate(sellable[:12]):
+                col = 0xFFFF40 if i == self.shop_idx else 0xFFFFFF
+                self.assets.draw_text(f"{'> ' if i == self.shop_idx else '  '}{obj['name']} x{cnt}  ->  +{obj['price']//2}G", 64, 110 + i * 36, col)
 
     def _draw_battle(self):
         b = self.battle
         if b["bg"]:
-            nat.blit_scaled(b["bg"], 0, 0, CW_W, CW_H - 180, 0, 0, b["bg"].width, b["bg"].height, 255, 0xFFFFFF)
-        # Enemies
-        for e in b["enemies"]:
-            if not e["alive"]:
-                continue
+            nat.blit_scaled(b["bg"], 0, 0, CW_W, CW_H, 0, 0, b["bg"].width, b["bg"].height, 255, 0xFFFFFF)
+
+        # Draw enemies cleanly centered inside the battle viewport (x=280..800, y=96..412)
+        alive_idx = [i for i, e in enumerate(b["enemies"]) if e["alive"]]
+        for slot_pos, idx in enumerate(alive_idx):
+            e = b["enemies"][idx]
             surf = self.assets.get_img("enemies", e["battler"])
             if surf:
-                nat.blit(surf, int(e["x"] - surf.width // 2), int(e["y"] - surf.height // 2), 0, 0, surf.width, surf.height, 255, 0xFFFFFF)
-        # Battle log
-        nat.draw_window(self.assets.win_img, 16, 16, CW_W - 32, 110, 220)
-        for i, line in enumerate(b["log"][-3:]):
-            self.assets.draw_text(line, 32, 28 + i * 28, 0xFFFFFF)
-        # Command + Party status
-        nat.draw_window(self.assets.win_img, 16, CW_H - 180, 200, 164, 235)
-        for i, c in enumerate(["Attack", "Skill", "Guard", "Escape"]):
-            col = 0xFFFF40 if i == b["cmd_idx"] and b["phase"] == "cmd" else 0xFFFFFF
-            self.assets.draw_text(("> " if i == b["cmd_idx"] else "  ") + c, 32, CW_H - 164 + i * 34, col)
-        nat.draw_window(self.assets.win_img, 224, CW_H - 180, CW_W - 240, 164, 235)
+                # Map RPG Maker troop x (0..816) into the right battle viewport (280..800)
+                vx = int(288 + (e["x"] / float(CW_W)) * 504)
+                vy = int(340 + (e["y"] - 436) * 0.6)
+                ex = max(284, min(CW_W - surf.width - 12, vx - surf.width // 2))
+                ey = max(96, min(410 - surf.height, vy - surf.height))
+                nat.blit(surf, ex, ey, 0, 0, surf.width, surf.height, 255, 0xFFFFFF)
+                if b["phase"] == "target" and idx == b["target_idx"]:
+                    self.assets.draw_text("v " + e["name"], max(284, ex), max(92, ey - 24), 0xFFFF40)
+
+        # Top battle log (fits inside Chaos Warrior's baked top frame y=8..76)
+        nat.fill_rect(14, 12, CW_W - 28, 66, 0, 0, 0, 220)
+        for i, line in enumerate(b["log"][-2:]):
+            self.assets.draw_text(line, 26, 18 + i * 28, 0xFFFFFF, max_w=CW_W - 52)
+
+        # Left panel (fits inside baked left frame x=12..262, y=96..412)
+        nat.fill_rect(14, 96, 246, 316, 0, 0, 0, 220)
+        if b["phase"] in ("skill", "item"):
+            title = "SKILLS" if b["phase"] == "skill" else "ITEMS"
+            self.assets.draw_text(title, 26, 108, 0xFFFFA0)
+            for i, entry in enumerate(b["sub_list"][:8]):
+                label = f"{entry['name']} ({entry.get('mpCost',0)})" if b["phase"] == "skill" else f"{entry[0]['name']} x{entry[1]}"
+                col = 0xFFFF40 if i == b["sub_idx"] else 0xFFFFFF
+                self.assets.draw_text(("> " if i == b["sub_idx"] else "  ") + label, 22, 142 + i * 32, col, max_w=230)
+        else:
+            for i, c in enumerate(["Attack", "Skill", "Item", "Guard", "Escape"]):
+                col = 0xFFFF40 if i == b["cmd_idx"] and b["phase"] == "cmd" else 0xFFFFFF
+                self.assets.draw_text(("> " if i == b["cmd_idx"] else "  ") + c, 28, 120 + i * 44, col)
+
+        # Bottom party status panel (fits inside baked bottom frame y=434..610)
+        nat.fill_rect(14, 434, CW_W - 28, 174, 0, 0, 0, 220)
         for i, aid in enumerate(self.party):
             ac = self.actors[aid]
-            self.assets.draw_text(f"{ac.name} LV{ac.level}  HP:{ac.hp}/{ac.mhp}  MP:{ac.mp}/{ac.mmp}", 244, CW_H - 160 + i * 34, 0xFFFFFF)
+            self.assets.draw_text(f"{ac.name:10s} LV{ac.level:<2d}  HP:{ac.hp:3d}/{ac.mhp:<3d}  MP:{ac.mp:3d}/{ac.mmp:<3d}", 28, 448 + i * 38, 0xFFFFFF)
 
     def run(self):
         nat.init("Chaos Warrior")
